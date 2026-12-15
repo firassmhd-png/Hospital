@@ -7,7 +7,7 @@ var PATHS = {
   inbox:'M4 4h16v16H4zM4 14h5l1 3h4l1-3h5', check:'M5 12l5 5L20 7', users:'M9 11a4 4 0 100-8 4 4 0 000 8zM2 21a7 7 0 0114 0M16 4a4 4 0 010 7M18 14a7 7 0 014 7',
   user:'M12 12a4 4 0 100-8 4 4 0 000 8zM4 21a8 8 0 0116 0', bell:'M6 9a6 6 0 1112 0c0 7 3 7 3 8H3c0-1 3-1 3-8M10 21h4',
   clip:'M8 4h8v3H8zM8 5H5v16h14V5h-3M9 14l2 2 4-4', plus:'M12 5v14M5 12h14', back:'M9 5l7 7-7 7', refresh:'M20 11a8 8 0 10-2 6M20 4v7h-7',
-  send:'M21 3L3 10l7 3 3 7zM10 13l5-5', phone:'M7 2h10v20H7zM11 18h2', cog:'M12 15a3 3 0 100-6 3 3 0 000 6zM19 12l2-1-2-4-2 1-2-1-1-3h-4L9 7 7 8 5 7l-2 4 2 1v0l-2 1 2 4 2-1 2 1 1 3h4l1-3 2-1 2 1 2-4-2-1z'
+  send:'M21 3L3 10l7 3 3 7zM10 13l5-5', alarm:'M12 8v5l3 2M12 21a8 8 0 100-16 8 8 0 000 16zM4 5l3-2M20 5l-3-2', phone:'M7 2h10v20H7zM11 18h2', cog:'M12 15a3 3 0 100-6 3 3 0 000 6zM19 12l2-1-2-4-2 1-2-1-1-3h-4L9 7 7 8 5 7l-2 4 2 1v0l-2 1 2 4 2-1 2 1 1 3h4l1-3 2-1 2 1 2-4-2-1z'
 };
 function icon(n) { return '<svg viewBox="0 0 24 24"><path d="' + PATHS[n] + '"/></svg>'; }
 
@@ -132,7 +132,7 @@ window.addEventListener('appinstalled', function () {
 });
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch(function (e) { console.error(e); });
-  navigator.serviceWorker.addEventListener('message', function (e) { if (e.data === 'push') refreshBadges(); });
+  navigator.serviceWorker.addEventListener('message', function (e) { if (e.data === 'push') { refreshBadges(); if (K.el && K.ctx) pollKiosk(); } });
 }
 
 function install() {
@@ -290,6 +290,7 @@ function enter(me) {
   clearInterval(S.poll);
   S.poll = setInterval(refreshBadges, 90000);
   if (pushOn() && me.pushKey) syncPush().catch(function (e) { console.error(e); });
+  if (me.user.role === 'supervisor' && kioskFlag()) openKiosk();
 }
 
 function shell() {
@@ -398,10 +399,16 @@ VIEWS.alerts = function (paint) {
 };
 
 VIEWS.account = function (paint) {
+  if (S.me.user.role !== 'nurse') return accountView(paint, '');
+  call('myPin').then(function (r) { accountView(paint, r.pin); });
+};
+
+function accountView(paint, pin) {
   var u = S.me.user, admin = u.role === 'admin', w = S.me.window;
   var html = '<div class="card row"><div class="avatar">' + esc(u.name.charAt(0)) + '</div><div class="grow"><b>' + esc(u.name) +
     '</b><p class="mute">' + esc(u.title) + ' · <span class="ltr">' + esc(u.login) + '</span></p>' +
     (S.me.supervisorName ? '<p class="mute">المشرف: ' + esc(S.me.supervisorName) + '</p>' : '') + '</div></div>';
+  if (pin) html += '<div class="card"><b>رمز إثبات الحضور (PIN)</b><p class="mute">يُطلب منك عند الإثبات المفاجئ للحضور على هاتف القسم. لا تعطه لأحد.</p><div class="creds ltr" style="letter-spacing:.4em">' + esc(pin) + '</div></div>';
   html += '<div class="card between"><div><b>إشعارات هذا الهاتف</b><p class="mute">' + (pushOn() ? 'مفعلة، وتصل حتى بعد تسجيل الخروج' : 'غير مفعلة') +
     '</p></div><button class="switch ' + (pushOn() ? 'on' : '') + '" id="pushSw" aria-label="إشعارات الهاتف"></button></div>' +
     (pushOn() ? '<button class="btn soft block" id="pushTest" style="margin-bottom:10px">' + icon('bell') + 'إرسال إشعار تجريبي لهذا الهاتف</button>' : '') + installButton('soft');
@@ -437,7 +444,7 @@ VIEWS.account = function (paint) {
     };
     on(v, 'go', function (where) { where === 'audit' ? auditSheet() : absenceSheet(); });
   });
-};
+}
 
 function auditSheet() {
   call('auditLog').then(function (list) {
@@ -583,6 +590,7 @@ VIEWS['supervisor.home'] = function (paint) {
       '<div class="stats"><button class="stat" data-f="wait"><b>' + n(['PENDING_SUP']) + '</b><span>بانتظارك</span></button>' +
       '<button class="stat" data-f="notify"><b>' + n(['APPROVED','ADMIN_REJECTED']) + '</b><span>أبلغ الممرض</span></button>' +
       '<button class="stat" data-f="all"><b>' + n(['PENDING_ADMIN']) + '</b><span>لدى الإدارة</span></button></div>';
+    html += '<button class="btn block" data-kiosk style="margin-bottom:12px">' + icon('alarm') + 'تشغيل وضع القسم (هاتف إثبات الحضور)</button>';
     html += '<button class="btn soft block" data-msg style="margin-bottom:12px">' + icon('send') + 'إرسال رسالة</button>';
     if (SHIFT_KEYS.every(function (k) { return caps[k].every(function (c) { return !c; }); })) html += '<div class="card"><b>حدد أعداد التمريض أولاً</b><p class="mute">لن يستطيع الممرضون التسجيل قبل تحديد السعة.</p><div class="actions"><button class="btn" data-go="cap">تحديد السعة</button></div></div>';
     var sent = all.filter(function (s) { return s.month === w.targetMonth; }).map(function (s) { return s.nurseId; });
@@ -591,6 +599,7 @@ VIEWS['supervisor.home'] = function (paint) {
       missing.map(function (m) { return '<span>' + esc(m.name) + '</span>'; }).join('') + '</div></div>';
     paint(setupCards() + html, function (v) {
       bindSetup(v);
+      $('[data-kiosk]', v).onclick = startKiosk;
       $('[data-msg]', v).onclick = function () {
         messageSheet([['team', 'كل فريقي'], ['admins', 'الإدارة']].concat(team.filter(function (t) { return t.active; }).map(function (t) { return [t.id, t.name]; })));
       };
@@ -926,6 +935,7 @@ VIEWS['admin.home'] = function (paint) {
       '</p><button class="btn" id="review">' + icon('check') + 'مراجعة الاعتمادات</button></div>' +
       '<div class="stats"><div class="stat"><b>' + sups.length + '</b><span>مشرف</span></div><div class="stat"><b>' + nurses + '</b><span>ممرض</span></div>' +
       '<div class="stat"><b>' + abs.length + '</b><span>غياب الشهر</span></div></div>' +
+      '<button class="btn block" data-presence style="margin-bottom:12px">' + icon('alarm') + 'إثبات حضور مفاجئ</button>' +
       '<button class="btn soft block" data-msg style="margin-bottom:12px">' + icon('send') + 'إرسال رسالة</button>' +
       sups.map(function (sp) {
         var mine = all.filter(function (s) { return s.supervisorId === sp.id && s.month === w.targetMonth; });
@@ -941,6 +951,7 @@ VIEWS['admin.home'] = function (paint) {
         messageSheet([['all', 'الجميع'], ['supervisors', 'كل المشرفين'], ['nurses', 'كل التمريض']].concat(
           sups.filter(function (x) { return x.active; }).map(function (x) { return [x.id, x.name + ' — ' + x.label]; })));
       };
+      $('[data-presence]', v).onclick = presenceSheet;
       $('#review', v).onclick = function () { S.ctx.filter = 'wait'; if (pending[0]) S.ctx.month = pending[0].month; go('requests'); };
     });
   });
@@ -993,6 +1004,357 @@ VIEWS['admin.sups'] = function (paint) {
       function (v) { bindMembers(v, list, 'supervisor'); });
   });
 };
+
+/* ========== إثبات الحضور المفاجئ ========== */
+
+/** نداء بدون شريط تحميل ولا رسائل، للفحص الدوري */
+function callQuiet(action, payload) {
+  return fetch(CFG.apiUrl, { method: 'POST', body: JSON.stringify({ action: action, payload: payload || {}, token: S.token }) })
+    .then(function (r) { return r.json(); })
+    .catch(function () { return { ok: false, error: 'تعذر الاتصال، تحقق من الإنترنت' }; });
+}
+
+var PROOF_CHIP = { present: ['ok', 'أثبت الحضور'], waiting: ['warn', 'بانتظار الإثبات'], missed: ['bad', 'لم يثبت'], rejected: ['bad', 'صورة مرفوضة'] };
+var PHOTOS = {};
+
+/* ----- الإدارة: إنشاء جولة ومتابعتها ----- */
+function presenceSheet() {
+  call('presenceHome').then(function (h) {
+    var opts = h.departments.map(function (d) {
+      return '<option value="' + d.id + '"' + (d.today ? '' : ' disabled') + '>' + esc(d.label) + ' — ' + esc(d.name) + ' (' + d.today + ' مجدول اليوم)</option>';
+    }).join('');
+    var recent = h.recent.map(function (r) {
+      return '<button class="card between" style="width:100%;text-align:right" data-round="' + r.id + '"><div><b>' + esc(r.department) + '</b>' +
+        '<p class="mute">' + esc(r.startedAt.slice(0, 16)) + ' · ' + r.minutes + ' د</p></div>' +
+        '<span class="chip ' + (r.open ? 'warn' : r.present === r.expected ? 'ok' : 'bad') + '">' + (r.open ? 'جارية' : '') + ' ' + r.present + '/' + r.expected + '</span></button>';
+    }).join('');
+    openSheet('<h2>إثبات حضور مفاجئ</h2><p class="mute" style="margin-bottom:12px">يرن هاتف القسم، ويُطلب فقط من المجدولين اليوم إثبات حضورهم.</p>' +
+      '<form><label class="f">القسم<select name="sup" required>' + opts + '</select></label>' +
+      '<label class="f">مدة القبول بالدقائق<input name="min" type="number" inputmode="numeric" min="2" max="120" value="' + h.defaultMinutes + '" required></label>' +
+      '<button class="btn block">' + icon('alarm') + 'إرسال الإنذار الآن</button></form>' +
+      (recent ? '<div class="title-row" style="margin-top:18px"><h2>آخر الجولات</h2></div>' + recent : ''),
+      function (el) {
+        $('form', el).onsubmit = function (e) {
+          e.preventDefault();
+          var f = this;
+          run($('button', f), function () {
+            return call('startRound', { supervisorId: f.sup.value, minutes: Number(f.min.value) }).then(function (r) { roundSheet(r.id); });
+          });
+        };
+        on(el, 'round', function (id) { roundSheet(id); });
+      });
+  });
+}
+
+function roundSheet(id) {
+  clearInterval(S.roundTimer);
+  var veil;
+  function paint(d) {
+    var r = d.round, box = $('#rr');
+    if (!box) return;
+    var present = d.rows.filter(function (x) { return x.state === 'present'; }).length;
+    box.innerHTML = '<div class="between"><div><h2>' + esc(r.department) + '</h2><p class="mute">' + esc(r.supervisorName) + ' · ' + esc(r.startedAt.slice(11, 16)) + ' · ' + r.minutes + ' دقيقة</p></div>' +
+      '<span class="chip ' + (r.open ? 'warn' : 'info') + '">' + (r.open ? 'متبقي ' + Math.floor(r.secondsLeft / 60) + ':' + pad(r.secondsLeft % 60) : r.cancelled ? 'أُلغيت' : 'انتهت') + '</span></div>' +
+      '<div class="stats" style="margin:12px 0"><div class="stat"><b>' + present + '</b><span>أثبتوا</span></div><div class="stat"><b>' +
+      d.rows.filter(function (x) { return x.state === 'waiting' || x.state === 'missed'; }).length + '</b><span>' + (r.open ? 'بانتظار' : 'لم يثبتوا') + '</span></div><div class="stat"><b>' + d.rows.length + '</b><span>المطلوبون</span></div></div>' +
+      d.rows.map(function (x) {
+        var c = PROOF_CHIP[x.state];
+        return '<div class="card row" style="align-items:center;gap:12px">' +
+          (x.proofId ? '<button class="pphoto" data-photo="' + x.proofId + '" aria-label="عرض الصورة"><img alt="" ' + (PHOTOS[x.proofId] ? 'src="' + PHOTOS[x.proofId] + '"' : '') + '></button>' : '<div class="pphoto empty-ph"></div>') +
+          '<div class="grow"><b>' + esc(x.name) + '</b><p class="mute">' + esc(x.title) + ' · ' + esc(S.me.shifts[x.shift] || '') + (x.at ? ' · <span class="ltr">' + esc(x.at.slice(11, 19)) + '</span>' : '') + '</p>' +
+          (x.note ? '<p class="note bad">' + esc(x.note) + '</p>' : '') + '</div><span class="chip ' + c[0] + '">' + c[1] + '</span></div>';
+      }).join('') +
+      (r.open ? '<div class="actions"><button class="btn danger" data-cancel>إلغاء الجولة</button></div>' : '');
+    // الصور تُجلب مرة واحدة لكل سجل
+    d.rows.forEach(function (x) {
+      if (x.proofId && !PHOTOS[x.proofId]) {
+        PHOTOS[x.proofId] = 'loading';
+        callQuiet('proofPhoto', { proofId: x.proofId }).then(function (res) {
+          PHOTOS[x.proofId] = res.ok && res.data.photo ? res.data.photo : '';
+          var img = $('[data-photo="' + x.proofId + '"] img');
+          if (img && PHOTOS[x.proofId]) img.src = PHOTOS[x.proofId];
+        });
+      } else if (PHOTOS[x.proofId] && PHOTOS[x.proofId] !== 'loading') {
+        var img = $('[data-photo="' + x.proofId + '"] img');
+        if (img && !img.getAttribute('src')) img.src = PHOTOS[x.proofId];
+      }
+    });
+    on(box, 'photo', function (pid) {
+      var src = PHOTOS[pid];
+      if (!src || src === 'loading') return toast('الصورة قيد التحميل', 'warn');
+      var who = d.rows.filter(function (x) { return x.proofId === pid; })[0];
+      openSheet('<h2>' + esc(who.name) + '</h2><img class="bigphoto" alt="" src="' + src + '">' +
+        '<div class="actions"><button class="btn soft" data-back>رجوع</button>' +
+        (who.state === 'present' ? '<button class="btn danger" data-bad>صورة غير مطابقة</button>' : '') + '</div>',
+        function (el2) {
+          $('[data-back]', el2).onclick = function () { roundSheet(id); };
+          var bad = $('[data-bad]', el2);
+          if (bad) bad.onclick = function () {
+            run(bad, function () { return call('rejectProof', { proofId: pid, reason: 'صورة غير مطابقة' }).then(function () { toast('تم الرفض', 'ok'); roundSheet(id); }); });
+          };
+        });
+    });
+    var cn = $('[data-cancel]', box);
+    if (cn) cn.onclick = function () {
+      run(cn, function () { return call('cancelRound', { roundId: id }).then(function () { toast('أُلغيت الجولة', 'ok'); tick(); }); });
+    };
+  }
+  function tick() {
+    if (!document.body.contains(veil)) return clearInterval(S.roundTimer);
+    callQuiet('roundResults', { roundId: id }).then(function (res) { if (res.ok) paint(res.data); });
+  }
+  openSheet('<div id="rr"><div class="skel"></div><div class="skel"></div></div><div class="actions"><button class="btn soft" data-close>إغلاق</button></div>', function (el) {
+    veil = el;
+    $('[data-close]', el).onclick = function () { clearInterval(S.roundTimer); closeSheet(); };
+    tick();
+    S.roundTimer = setInterval(tick, 6000);
+  });
+}
+
+/* ----- هاتف القسم (وضع القسم) ----- */
+var K = { el: null, timer: 0, clock: 0, ring: 0, ctx: null, wake: null, round: null, muted: false, ringFor: '', stream: null,
+          pick: null, pin: '', busy: false, idleTimer: 0, exitArm: 0 };
+function kioskFlag() { try { return localStorage.getItem('nurse_kiosk') === '1'; } catch (e) { return false; } }
+function setKioskFlag(v) { try { v ? localStorage.setItem('nurse_kiosk', '1') : localStorage.removeItem('nurse_kiosk'); } catch (e) {} }
+
+function startKiosk() {
+  setKioskFlag(true);
+  openKiosk();
+}
+
+function openKiosk() {
+  if (K.el) return;
+  K.el = document.createElement('div');
+  K.el.id = 'kiosk';
+  document.body.appendChild(K.el);
+  kioskGate();
+}
+
+/** المتصفح يشترط لمسة قبل تشغيل الصوت أو الكاميرا، لذلك تظهر هذه الشاشة بعد كل فتح للتطبيق */
+function kioskGate() {
+  K.el.className = 'idle';
+  K.el.innerHTML = '<img src="icons/logo.png" alt="" width="96" height="96"><h1>' + esc(S.me.user.label || S.me.user.name) + '</h1>' +
+    '<p>وضع القسم لإثبات الحضور المفاجئ</p><ul><li>ضع الهاتف على الشاحن</li><li>ارفع صوت الرنين ولا تضعه على الصامت</li><li>اسمح بالكاميرا عند الطلب</li></ul>' +
+    '<button class="btn block" id="kgo">' + icon('alarm') + 'تفعيل وضع القسم</button><button class="kx" id="kout">خروج</button>';
+  $('#kgo', K.el).onclick = function () {
+    try {
+      K.ctx = K.ctx || new (window.AudioContext || window.webkitAudioContext)();
+      if (K.ctx.resume) K.ctx.resume();
+    } catch (e) { console.error(e); }
+    keepAwake();
+    // طلب إذن الكاميرا الآن حتى لا يظهر السؤال لأول موظف أثناء الجولة
+    (navigator.mediaDevices && navigator.mediaDevices.getUserMedia
+      ? navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false }).then(function (s) { s.getTracks().forEach(function (t) { t.stop(); }); }, function () { toast('لم يُسمح بالكاميرا، لن يستطيع الموظفون الإثبات', 'bad'); })
+      : Promise.resolve()).then(function () { kioskIdle(); startPolling(); });
+  };
+  $('#kout', K.el).onclick = function () { leaveKiosk(); };
+}
+
+function keepAwake() {
+  if (!('wakeLock' in navigator)) return;
+  navigator.wakeLock.request('screen').then(function (l) { K.wake = l; }, function () {});
+}
+document.addEventListener('visibilitychange', function () { if (K.el && !document.hidden) { keepAwake(); pollKiosk(); } });
+
+function leaveKiosk(force) {
+  if (!force && !K.exitArm) {
+    K.exitArm = setTimeout(function () { K.exitArm = 0; var b = $('#kout', K.el); if (b) b.textContent = 'خروج'; }, 4000);
+    var b = $('#kout', K.el);
+    if (b) b.textContent = 'اضغط مرة أخرى للتأكيد';
+    return;
+  }
+  clearTimeout(K.exitArm); K.exitArm = 0;
+  stopRing(); stopCamera(); clearInterval(K.timer); clearInterval(K.clock);
+  if (K.wake && K.wake.release) K.wake.release();
+  setKioskFlag(false);
+  K.el.remove(); K.el = null; K.round = null; K.ringFor = '';
+}
+
+function startPolling() {
+  clearInterval(K.timer);
+  pollKiosk();
+  K.timer = setInterval(pollKiosk, 10000);
+}
+
+function pollKiosk() {
+  if (!K.el || K.busy) return;
+  callQuiet('kioskPoll').then(function (res) {
+    if (!K.el) return;
+    if (!res.ok) {
+      if (res.code === 'AUTH') { leaveKiosk(true); store.set(''); S.token = ''; S.me = null; return showLogin(); }
+      return kioskStatus('انقطع الاتصال، تتم إعادة المحاولة…');
+    }
+    var d = res.data;
+    if (!d.active) {
+      if (K.round) { K.round = null; stopRing(); stopCamera(); kioskIdle(); }
+      return kioskStatus('');
+    }
+    var isNew = !K.round || K.round.id !== d.id;
+    K.round = d; d.until = Date.now() + d.secondsLeft * 1000;
+    if (isNew) { K.muted = false; K.pick = null; }
+    if (K.pick) return;               // موظف في منتصف الإثبات، لا نقاطعه
+    kioskAlarm();
+    if (!K.muted) startRing(d.id);
+  });
+}
+
+function kioskStatus(msg) {
+  var s = $('#kstat', K.el);
+  if (s) s.textContent = msg;
+}
+
+function kioskIdle() {
+  clearInterval(K.clock);
+  K.el.className = 'idle ready';
+  K.el.innerHTML = '<img src="icons/logo.png" alt="" width="96" height="96"><h1>' + esc(S.me.user.label || S.me.user.name) + '</h1>' +
+    '<div class="clock" id="kclock"></div><p>وضع القسم جاهز، بانتظار طلب الإدارة</p><p class="mute" id="kstat"></p>' +
+    '<button class="kx" id="kout">خروج من وضع القسم</button>';
+  $('#kout', K.el).onclick = function () { leaveKiosk(); };
+  var tickClock = function () { var c = $('#kclock', K.el); if (c) c.textContent = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); };
+  tickClock();
+  K.clock = setInterval(tickClock, 15000);
+}
+
+/* قائمة الأسماء أثناء الإنذار */
+function kioskAlarm() {
+  clearInterval(K.clock);
+  var d = K.round;
+  K.el.className = 'alarm';
+  K.el.innerHTML = '<div class="khead"><h1>إثبات حضور مفاجئ</h1><div class="count" id="kleft"></div><p id="kprog"></p>' +
+    '<button class="kx" id="kmute">كتم الجرس</button></div><div class="kgrid" id="kgrid"></div><p class="kfoot">اختر اسمك، اكتب رمز PIN، وستُلتقط لك صورة للتأكيد</p>';
+  $('#kmute', K.el).onclick = function () { K.muted = true; stopRing(); this.remove(); };
+  var paintList = function () {
+    var left = Math.max(0, Math.round((d.until - Date.now()) / 1000));
+    var lb = $('#kleft', K.el);
+    if (!lb) return clearInterval(K.clock);
+    lb.textContent = pad(Math.floor(left / 60)) + ':' + pad(left % 60);
+    if (left <= 0) { clearInterval(K.clock); K.round = null; stopRing(); kioskIdle(); }
+  };
+  var done = d.done || [];
+  $('#kprog', K.el).textContent = 'أثبت ' + done.length + ' من ' + d.people.length;
+  $('#kgrid', K.el).innerHTML = d.people.map(function (p) {
+    var ok = done.indexOf(p.id) > -1;
+    return '<button class="kn' + (ok ? ' ok' : '') + '" data-id="' + p.id + '"' + (ok ? ' disabled' : '') + '><b>' + esc(p.name) + '</b><small>' + (ok ? '✓ تم الإثبات' : esc(p.title)) + '</small></button>';
+  }).join('');
+  on($('#kgrid', K.el), 'id', function (id) { kioskPin(id); });
+  paintList();
+  K.clock = setInterval(paintList, 1000);
+  if (done.length >= d.people.length) stopRing();
+}
+
+/* الجرس: نغمتان متكررتان بصوت عالٍ مع اهتزاز */
+function bell() {
+  if (!K.ctx) return;
+  var t = K.ctx.currentTime;
+  [[880, 0], [1318, 0.0], [880, 0.5], [1318, 0.5]].forEach(function (n) {
+    var o = K.ctx.createOscillator(), g = K.ctx.createGain();
+    o.type = 'sine'; o.frequency.value = n[0];
+    g.gain.setValueAtTime(0.0001, t + n[1]);
+    g.gain.exponentialRampToValueAtTime(0.9, t + n[1] + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + n[1] + 0.9);
+    o.connect(g); g.connect(K.ctx.destination);
+    o.start(t + n[1]); o.stop(t + n[1] + 1);
+  });
+  if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
+}
+function startRing(id) {
+  if (K.ringFor === id && K.ring) return;
+  stopRing();
+  K.ringFor = id;
+  if (K.ctx && K.ctx.resume) K.ctx.resume();
+  bell();
+  K.ring = setInterval(bell, 2200);
+}
+function stopRing() { clearInterval(K.ring); K.ring = 0; }
+
+/* ----- الإثبات: PIN ثم صورة صامتة ----- */
+function stopCamera() {
+  if (K.stream) { K.stream.getTracks().forEach(function (t) { t.stop(); }); K.stream = null; }
+  clearTimeout(K.idleTimer);
+}
+
+function kioskPin(id) {
+  var person = K.round.people.filter(function (p) { return p.id === id; })[0];
+  K.pick = id; K.pin = '';
+  stopRing();
+  K.el.className = 'pin';
+  K.el.innerHTML = '<div class="khead"><h1>' + esc(person.name) + '</h1><p>اكتب رمز PIN الخاص بك</p></div>' +
+    '<div class="dots" id="kdots"></div><p class="kerr" id="kerr"></p>' +
+    '<div class="pad">' + [1, 2, 3, 4, 5, 6, 7, 8, 9, '', 0, '⌫'].map(function (n) {
+      return n === '' ? '<span></span>' : '<button data-k="' + n + '">' + n + '</button>';
+    }).join('') + '</div><div class="kcam"><video id="kvid" autoplay playsinline muted></video><small>تُلتقط صورتك عند التأكيد وتُحفظ للإدارة</small></div>' +
+    '<button class="kx" id="kback">رجوع</button>';
+  var dots = function () { $('#kdots', K.el).innerHTML = [0, 1, 2, 3].map(function (i) { return '<i class="' + (i < K.pin.length ? 'on' : '') + '"></i>'; }).join(''); };
+  dots();
+  startCamera();
+  K.idleTimer = setTimeout(kioskBack, 45000);
+  $('#kback', K.el).onclick = kioskBack;
+  on(K.el, 'k', function (k) {
+    if (K.busy) return;
+    $('#kerr', K.el).textContent = '';
+    if (k === '⌫') K.pin = K.pin.slice(0, -1);
+    else if (K.pin.length < 4) K.pin += k;
+    dots();
+    if (K.pin.length === 4) submitPin(id);
+  });
+}
+
+function kioskBack() {
+  stopCamera(); K.pick = null; K.pin = ''; K.busy = false;
+  if (K.round && K.round.until > Date.now()) { kioskAlarm(); } else { K.round = null; kioskIdle(); }
+  pollKiosk();
+}
+
+function startCamera() {
+  K.camErr = '';
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { K.camErr = 'هذا المتصفح لا يدعم الكاميرا'; return; }
+  navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 480 } }, audio: false }).then(function (s) {
+    if (!K.el || !K.pick) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
+    K.stream = s;
+    var v = $('#kvid', K.el);
+    if (v) v.srcObject = s;
+  }, function () { K.camErr = 'اسمح للتطبيق باستخدام الكاميرا ثم أعد المحاولة'; });
+}
+
+/** يلتقط إطاراً صغيراً بصيغة JPEG ويضبط جودته ليبقى تحت حد الخادم */
+function snapshot() {
+  var v = $('#kvid', K.el);
+  if (!v || !v.videoWidth) return '';
+  var w = 240, h = Math.round(v.videoHeight * w / v.videoWidth);
+  var c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  c.getContext('2d').drawImage(v, 0, 0, w, h);
+  var q = 0.6, out = c.toDataURL('image/jpeg', q);
+  while (out.length > 42000 && q > 0.25) { q -= 0.1; out = c.toDataURL('image/jpeg', q); }
+  return out;
+}
+
+function submitPin(id) {
+  if (K.camErr) { K.pin = ''; $('#kerr', K.el).textContent = K.camErr; return startCamera(), repaintDots(); }
+  K.busy = true;
+  var tries = 0;
+  (function grab() {
+    var photo = snapshot();
+    if (!photo && tries++ < 12) return setTimeout(grab, 250);
+    if (!photo) { K.busy = false; K.pin = ''; repaintDots(); return $('#kerr', K.el).textContent = 'تعذر تشغيل الكاميرا، أعد المحاولة'; }
+    $('#kerr', K.el).textContent = 'جاري التسجيل…';
+    callQuiet('submitProof', { roundId: K.round.id, nurseId: id, pin: K.pin, photo: photo }).then(function (res) {
+      K.busy = false;
+      if (!K.el) return;
+      if (res.ok) {
+        stopCamera();
+        K.round.done = (K.round.done || []).concat([id]);
+        K.el.className = 'okscreen';
+        K.el.innerHTML = '<div class="tick">✓</div><h1>تم تسجيل حضورك</h1><p>' + esc(res.data.name) + '</p><p class="mute"><span class="ltr">' + esc(res.data.at.slice(11, 19)) + '</span></p>';
+        return setTimeout(function () { K.pick = null; if (K.round && K.round.until > Date.now()) { kioskAlarm(); if (!K.muted && (K.round.done || []).length < K.round.people.length) startRing(K.round.id); } else kioskIdle(); pollKiosk(); }, 2200);
+      }
+      K.pin = ''; repaintDots();
+      $('#kerr', K.el).textContent = res.error || 'تعذر التسجيل';
+      if (/انتهت|أُلغيت|سبق/.test(res.error || '')) setTimeout(kioskBack, 2000);
+    });
+  })();
+}
+function repaintDots() { var d = $('#kdots', K.el); if (d) d.innerHTML = '<i></i><i></i><i></i><i></i>'; }
 
 /* ========== البداية ========== */
 function hideSplash() { $('#splash').classList.add('gone'); }

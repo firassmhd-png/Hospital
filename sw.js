@@ -1,7 +1,7 @@
 /* يعمل في خلفية الهاتف حتى والتطبيق مغلق: يثبت التطبيق ويستقبل الإشعارات */
 importScripts('config.js');
 
-var CACHE = 'nurse-v3';
+var CACHE = 'nurse-v4';
 var SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/logo.png'];
 
 self.addEventListener('install', function (e) {
@@ -42,10 +42,11 @@ function deviceKey() {
   });
 }
 
-function show(title, body, tag) {
+function show(title, body, tag, type) {
+  var alarm = type === 'alarm';
   return self.registration.showNotification(title, {
-    body: body, tag: tag, dir: 'rtl', lang: 'ar',
-    icon: 'icons/icon-192.png', badge: 'icons/badge-96.png', vibrate: [200, 100, 200]
+    body: body, tag: tag, dir: 'rtl', lang: 'ar', requireInteraction: alarm, renotify: alarm,
+    icon: 'icons/icon-192.png', badge: 'icons/badge-96.png', vibrate: alarm ? [500, 200, 500, 200, 500, 200, 500] : [200, 100, 200]
   });
 }
 
@@ -58,7 +59,7 @@ self.addEventListener('push', function (e) {
   }).catch(function () { return []; }).then(function (list) {
     // المتصفح يشترط إظهار إشعار مع كل إشارة
     var shown = list.length
-      ? Promise.all(list.map(function (n) { return show(n.title, n.body, n.id); }))
+      ? Promise.all(list.map(function (n) { return show(n.title, n.body, n.id, n.type); }))
       : show('مستشفى الطب الوقائي', 'لديك تحديث جديد، افتح التطبيق', 'generic');
     return shown.then(function () { return self.clients.matchAll({ type: 'window' }); })
       .then(function (all) { all.forEach(function (c) { c.postMessage('push'); }); });
