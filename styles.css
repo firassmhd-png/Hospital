@@ -340,6 +340,14 @@ body.kiosk-on #toasts{z-index:96}
 #kiosk .kpbtn.danger svg{color:#fda4af}
 #kiosk .kpbtn:active{background:#ffffff2a}
 @media (max-width:380px){#kiosk .kpanel{grid-template-columns:1fr}}
+/* حماية الشاشة من الاحتراق في وضع الانتظار */
+#kiosk .kmove{display:flex;flex-direction:column;align-items:center;gap:10px;transition:transform 2.5s ease,opacity 1.5s ease}
+#kiosk.idle{transition:background-color 1.5s ease}
+#kiosk.saver{background:#000}
+#kiosk.saver .kmove{transform:translate(var(--sx,0),var(--sy,0)) scale(.82);opacity:.32}
+#kiosk.saver .kmove img{filter:grayscale(1)}
+#kiosk.saver .kb.bad{animation:none}
+#kiosk.saver .klock{opacity:.12;background:transparent}
 .okt{color:var(--ok);font-weight:700}
 .badt{color:var(--bad);font-weight:700}
 

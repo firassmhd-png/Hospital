@@ -2049,6 +2049,7 @@ function backPressed() {
 /** كل لمسة: تجدد حماية زر الرجوع، وتفعّل إذن الصوت مرة واحدة (بلا أي صوت)، وتعيد ملء الشاشة */
 function onKioskTouch() {
   fillGuard();
+  if (K.mode === 'idle') saverArm();   // اللمسة توقظ الشاشة الخافتة
   if (K.mode !== 'auth' && (!ALARM.ok || (K.alarmOn && ALARM.el && ALARM.el.paused))) armAudio();
   if (document.fullscreenElement === null && document.documentElement.requestFullscreen && K.mode !== 'auth' && !$('#sheet-root .veil')) {
     document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(function () {});
@@ -2239,19 +2240,48 @@ function kioskIdle() {
   K.mode = 'idle';
   clearInterval(K.clock);
   K.el.className = 'idle ready';
-  K.el.innerHTML = lockButton() + '<img src="icons/logo.png" alt="" width="96" height="96"><h1>' + esc(deptTitle()) + '</h1>' +
+  K.el.innerHTML = lockButton() + '<div class="kmove"><img src="icons/logo.png" alt="" width="96" height="96"><h1>' + esc(deptTitle()) + '</h1>' +
     '<div class="clock" id="kclock"></div><p>وضع القسم يعمل — بانتظار طلب الإدارة</p>' +
-    '<div class="kbadges" id="kbadges"></div>' + (K.lastDone ? '<p class="mute">' + esc(K.lastDone) + '</p>' : '');
+    '<div class="kbadges" id="kbadges"></div>' + (K.lastDone ? '<p class="mute">' + esc(K.lastDone) + '</p>' : '') + '</div>';
   $('#klock', K.el).onclick = kioskUnlock;
   var tickClock = function () { var c = $('#kclock', K.el); if (c) c.textContent = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); };
   tickClock();
   K.clock = setInterval(tickClock, 15000);
   kioskBadges();
+  saverArm();
+}
+
+/* ----- حماية الشاشة من الاحتراق (وضع الانتظار فقط) -----
+   بعد دقيقة دون لمس: خلفية سوداء ومحتوى خافت يتحرك موضعه كل دقيقة، فلا تبقى صورة ثابتة على الشاشة.
+   أي لمسة أو إنذار يعيد الشاشة كاملة فوراً. */
+var SAVER_AFTER = 60000;
+function saverArm() {
+  clearTimeout(K.saverTimer);
+  saverOff();
+  if (K.mode === 'idle') K.saverTimer = setTimeout(saverOn, SAVER_AFTER);
+}
+function saverOn() {
+  if (!K.el || K.mode !== 'idle' || $('#sheet-root .veil')) return saverArm();
+  K.el.classList.add('saver');
+  saverShift();
+  clearInterval(K.shiftTimer);
+  K.shiftTimer = setInterval(saverShift, 60000);
+}
+function saverShift() {
+  if (!K.el || K.mode !== 'idle') return saverOff();
+  var r = function (n) { return Math.round(Math.random() * 2 * n - n) + 'px'; };
+  K.el.style.setProperty('--sx', r(Math.min(40, innerWidth * 0.08)));
+  K.el.style.setProperty('--sy', r(Math.min(160, innerHeight * 0.18)));
+}
+function saverOff() {
+  clearInterval(K.shiftTimer); K.shiftTimer = 0;
+  if (K.el && K.el.classList.contains('saver')) { K.el.classList.remove('saver'); K.wokeAt = Date.now(); }
 }
 
 /* قائمة الأسماء أثناء الإنذار */
 function kioskAlarm() {
   if (!K.el || !K.round) return;
+  clearTimeout(K.saverTimer); saverOff();
   K.mode = 'alarm';
   clearInterval(K.clock);
   var d = K.round, done = d.done || [], complete = done.length >= d.people.length;
@@ -2292,6 +2322,7 @@ function kioskAlarm() {
 /* ----- لوحة هاتف القسم (مقفلة) ----- */
 function kioskUnlock() {
   if (K.panel || $('#sheet-root .veil')) return;
+  if (Date.now() - (K.wokeAt || 0) < 600) return;   // اللمسة التي أيقظت الشاشة لا تفتح النافذة
   openSheet('<h2>لوحة هاتف القسم</h2><p class="mute" style="margin-bottom:12px">للمسؤول فقط. أدخل كلمة مرور حساب القسم، أو تفتحها الإدارة عن بعد من حسابها.</p>' +
     '<form autocomplete="off"><label class="f">كلمة مرور القسم<input type="password" name="pw" required autocomplete="off"></label>' +
     '<div class="actions"><button type="button" class="btn soft" data-x>إلغاء</button><button class="btn">' + icon('lock') + 'فتح</button></div></form>', function (el) {
