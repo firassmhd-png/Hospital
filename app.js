@@ -51,6 +51,9 @@ var MEMO = {}, INFLIGHT = {}, QUEUE = [], READ_MODE = 'swr', MAX_AGE = 5 * 60000
 
 /** لا ينتظر أي طلب أكثر من 40 ثانية: يظهر سبب واضح بدل بقاء التحميل للأبد */
 function post(action, payload) {
+  if (!CFG.apiUrl || /PASTE_DEPLOYMENT_ID/.test(CFG.apiUrl)) {
+    return Promise.resolve({ ok: false, code: 'CFG', error: 'رابط الخادم غير مضبوط: ضع رابط /exec الخاص بك داخل الملف web/config.js ثم ارفعه من جديد' });
+  }
   var ctl = window.AbortController ? new AbortController() : null, timedOut = false, timer = 0;
   var limit = new Promise(function (resolve, reject) {
     timer = setTimeout(function () { timedOut = true; if (ctl) ctl.abort(); reject(new Error('timeout')); }, 40000);
