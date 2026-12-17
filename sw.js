@@ -1,7 +1,7 @@
 /* يعمل في خلفية الهاتف حتى والتطبيق مغلق: يثبت التطبيق ويستقبل الإشعارات */
 importScripts('config.js');
 
-var CACHE = 'nurse-v6';
+var CACHE = 'nurse-v6.1';
 var SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/logo.png'];
 
 self.addEventListener('install', function (e) {

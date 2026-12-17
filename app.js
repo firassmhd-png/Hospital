@@ -49,10 +49,23 @@ function loading(d) { busy = Math.max(0, busy + d); $('#bar').classList.toggle('
    ========================================================================== */
 var MEMO = {}, INFLIGHT = {}, QUEUE = [], READ_MODE = 'swr', MAX_AGE = 5 * 60000, flushTimer = 0;
 
+/** لا ينتظر أي طلب أكثر من 40 ثانية: يظهر سبب واضح بدل بقاء التحميل للأبد */
 function post(action, payload) {
-  return fetch(CFG.apiUrl, { method: 'POST', body: JSON.stringify({ action: action, payload: payload || {}, token: S.token }) })
-    .then(function (r) { return r.json(); })
-    .catch(function () { return { ok: false, error: 'تعذر الاتصال، تحقق من الإنترنت', code: 'NET' }; })
+  var ctl = window.AbortController ? new AbortController() : null, timedOut = false, timer = 0;
+  var limit = new Promise(function (resolve, reject) {
+    timer = setTimeout(function () { timedOut = true; if (ctl) ctl.abort(); reject(new Error('timeout')); }, 40000);
+  });
+  var req = fetch(CFG.apiUrl, { method: 'POST', body: JSON.stringify({ action: action, payload: payload || {}, token: S.token }), signal: ctl ? ctl.signal : undefined })
+    .then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
+  return Promise.race([req, limit])
+    .catch(function (e) {
+      return { ok: false, code: 'NET', error: timedOut ? 'الخادم لم يرد خلال 40 ثانية. تحقق من الإنترنت وأعد المحاولة'
+        : (e && /HTTP|JSON|Unexpected/.test(String(e.message)) ? 'رد غير صالح من الخادم (تأكد من نشر إصدار جديد في Apps Script)' : 'تعذر الاتصال، تحقق من الإنترنت') };
+    })
+    .then(function (res) { clearTimeout(timer); return res; })
     .then(function (res) {
       res = res || { ok: false, error: 'لا يوجد رد من الخادم' };
       if (res.rev) noteRev(res.rev);
@@ -219,6 +232,20 @@ function run(btn, promiseFn) {
   return promiseFn().catch(function (e) { if (e && e.stack) console.error(e); })
     .then(function () { if (btn) btn.classList.remove('loading'); });
 }
+
+/* لوحة المفاتيح: الشاشة تتقلص لمساحة ما فوق لوحة المفاتيح، والخانة التي يُكتب فيها تنتقل للوسط دائماً */
+(function () {
+  var vv = window.visualViewport, root = document.documentElement;
+  function fit() { root.style.setProperty('--vvh', Math.round(vv.height) + 'px'); }
+  if (vv) { vv.addEventListener('resize', fit); fit(); }
+  document.addEventListener('focusin', function (e) {
+    var t = e.target;
+    if (!t || !/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+    [300, 700].forEach(function (ms) {
+      setTimeout(function () { if (document.activeElement === t) try { t.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (x) {} }, ms);
+    });
+  });
+})();
 
 function toast(msg, type) {
   if (!msg) return;
@@ -574,8 +601,15 @@ function loginDone(r, password) {
     setDeptDevice({ login: r.me.user.login, name: r.me.user.label || r.me.user.name });
     rememberDeptPw(password);
   }
-  enter(r.me);
+  try { enter(r.me); }
+  catch (e) { console.error(e); toast('خطأ في فتح الحساب: ' + (e && e.message), 'bad'); }
 }
+/* أي خطأ غير متوقع يظهر للمستخدم برسالة بدل أن يتوقف التطبيق بصمت */
+window.addEventListener('error', function (e) { if (e && e.message) toast('خطأ في التطبيق: ' + e.message, 'bad'); });
+window.addEventListener('unhandledrejection', function (e) {
+  var r = e && e.reason;
+  if (r && r.stack) toast('خطأ في التطبيق: ' + r.message, 'bad');
+});
 
 function showLogin() {
   clearInterval(S.poll);
@@ -1968,36 +2002,52 @@ function openKiosk() {
   if (!BAT && navigator.getBattery) navigator.getBattery().then(function (b) { BAT = b; }, function () {});
 }
 
-/* ----- القفل: الرجوع، القائمة، مغادرة الصفحة، ملء الشاشة ----- */
+/* ----- القفل: الرجوع، القائمة، مغادرة الصفحة، ملء الشاشة -----
+   زر الرجوع: يحتفظ التطبيق دائماً بثلاث «خطوات رجوع» احتياطية تُجدَّد مع كل لمسة للشاشة،
+   فلا يصل الرجوع المتكرر إلى خارج التطبيق. ومتصفح Chrome الحديث يلغي الرجوع نفسه (Navigation API). */
+var GUARD = 3;
+function guardLevel() { return (history.state && history.state.kg) || 0; }
+function fillGuard() {
+  for (var i = guardLevel() + 1; i <= GUARD; i++) history.pushState({ kiosk: 1, kg: i }, '');
+}
 function lockdown(on) {
   document.body.classList.toggle('kiosk-on', on);
   if (on && !K.locked) {
     K.locked = true;
-    history.pushState({ kiosk: 1 }, '');
+    if (!guardLevel()) history.replaceState({ kiosk: 1, kg: 0 }, '');
+    fillGuard();
     window.addEventListener('popstate', onKioskBack);
-    document.addEventListener('pointerup', onKioskTouch, true);
+    document.addEventListener('pointerdown', onKioskTouch, true);
     document.addEventListener('contextmenu', noMenu, true);
     window.addEventListener('beforeunload', onKioskUnload);
+    if (window.navigation && navigation.addEventListener) navigation.addEventListener('navigate', onKioskNavigate);
   } else if (!on && K.locked) {
     K.locked = false;
     window.removeEventListener('popstate', onKioskBack);
-    document.removeEventListener('pointerup', onKioskTouch, true);
+    document.removeEventListener('pointerdown', onKioskTouch, true);
     document.removeEventListener('contextmenu', noMenu, true);
     window.removeEventListener('beforeunload', onKioskUnload);
+    if (window.navigation && navigation.removeEventListener) navigation.removeEventListener('navigate', onKioskNavigate);
   }
 }
-/** زر الرجوع لا يُخرج من وضع القسم: تعود الصفحة نفسها فوراً */
+function onKioskNavigate(e) {
+  if (!K.locked || K.allowUnload || e.navigationType !== 'traverse' || !e.cancelable) return;
+  e.preventDefault();
+  backPressed();
+}
 function onKioskBack() {
-  history.pushState({ kiosk: 1 }, '');
-  K.guard = false;
+  if (guardLevel() < 1) history.pushState({ kiosk: 1, kg: 1 }, '');
+  backPressed();
+}
+function backPressed() {
   if (K.mode === 'pin') return kioskBack();
   toast('وضع القسم مقفل — لا يمكن الخروج منه', 'bad');
 }
-/** كل لمسة: تحمي زر الرجوع، وتفعّل الصوت إن لم يكن مفعّلاً، وتعيد ملء الشاشة */
+/** كل لمسة: تجدد حماية زر الرجوع، وتفعّل إذن الصوت مرة واحدة (بلا أي صوت)، وتعيد ملء الشاشة */
 function onKioskTouch() {
-  if (!K.guard) { history.pushState({ kiosk: 1 }, ''); K.guard = true; }
-  if (!ALARM.ok || (ALARM.el && ALARM.el.paused)) armAudio();
-  if (document.fullscreenElement === null && document.documentElement.requestFullscreen && K.mode !== 'auth') {
+  fillGuard();
+  if (K.mode !== 'auth' && (!ALARM.ok || (K.alarmOn && ALARM.el && ALARM.el.paused))) armAudio();
+  if (document.fullscreenElement === null && document.documentElement.requestFullscreen && K.mode !== 'auth' && !$('#sheet-root .veil')) {
     document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(function () {});
   }
   if (K.panel) panelActivity();
@@ -2013,54 +2063,65 @@ document.addEventListener('visibilitychange', function () {
   if (document.hidden) return;
   if (K.el) {
     keepAwake();
-    if (K.mode !== 'auth') { if (!ALARM.ok || (ALARM.el && ALARM.el.paused)) armAudio(); pollKiosk(); }
+    if (K.mode !== 'auth') { if (!ALARM.ok || K.alarmOn) armAudio(); pollKiosk(); }
   }
   pollRev();
 });
 
-/* ----- الصوت: عنصر صوت واحد يعمل باستمرار (بصوت شبه معدوم)، ويُرفع لأعلى مستوى عند الإنذار -----
-   تشغيله المستمر يُبقي التطبيق حياً في الخلفية، ويجعل رفع الصوت فورياً حتى لو أُطفئت الشاشة. */
+/* ----- الصوت -----
+   لا يصدر أي صوت إطلاقاً خارج الإنذار. عند أول لمسة للشاشة يُفتح «إذن الصوت» بتشغيل لحظي بمستوى صفر
+   ثم إيقاف فوري، فيرن الجرس لاحقاً بأعلى صوت دون الحاجة للمس الشاشة. */
 function alarmEl() {
   if (ALARM.el) return ALARM.el;
   var a = new Audio(SND.url('alarm'));
   a.loop = true; a.preload = 'auto';
   a.setAttribute('playsinline', '');
-  level(a, false);
-  // لا شيء من خارج التطبيق يوقف الصوت (أزرار الوسائط أو سماعة البلوتوث أو الإشعار)
+  // أثناء الإنذار فقط: لا شيء من خارج التطبيق يوقف الجرس (أزرار الوسائط، الإشعار، سماعة بلوتوث)
   a.addEventListener('pause', function () {
-    if (!K.el || !ALARM.ok || K.mode === 'auth') return;
-    setTimeout(function () { if (a.paused && K.el) a.play().catch(function () { ALARM.ok = false; kioskBadges(); }); }, 250);
+    if (!K.alarmOn || !K.el) return;
+    setTimeout(function () { if (K.alarmOn && a.paused) a.play().catch(audioBlocked); }, 250);
   });
   ALARM.el = a;
   if ('mediaSession' in navigator) {
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({ title: 'وضع القسم يعمل', artist: deptTitle() });
-      ['pause', 'stop', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack'].forEach(function (x) {
-        try { navigator.mediaSession.setActionHandler(x, function () { a.play().catch(function () {}); }); } catch (e) {}
-      });
-    } catch (e) {}
+    ['pause', 'stop'].forEach(function (x) {
+      try { navigator.mediaSession.setActionHandler(x, function () { if (K.alarmOn) a.play().catch(audioBlocked); }); } catch (e) {}
+    });
   }
   return a;
 }
-function level(a, loud) {
-  a.volume = loud ? 1 : 0.001;
-  if (isIOS) a.muted = !loud;   // iPhone يتجاهل مستوى الصوت
-}
+function audioBlocked() { ALARM.ok = false; kioskBadges(); }
 function armAudio() {
+  if (K.mode === 'auth') return Promise.resolve(false);
   var a = alarmEl();
-  level(a, K.alarmOn);
-  return a.play().then(function () { ALARM.ok = true; kioskBadges(); return true; },
-    function () { ALARM.ok = false; kioskBadges(); return false; });
+  if (K.alarmOn) {
+    a.muted = false; a.volume = 1;
+    return a.play().then(function () { ALARM.ok = true; kioskBadges(); return true; }, function () { audioBlocked(); return false; });
+  }
+  if (ALARM.ok || ALARM.arming) return Promise.resolve(ALARM.ok);
+  ALARM.arming = true;
+  a.volume = 0;
+  if (isIOS) a.muted = true;   // iPhone يتجاهل مستوى الصوت
+  return a.play().then(function () {
+    ALARM.arming = false;
+    if (!K.alarmOn) { a.pause(); try { a.currentTime = 0; } catch (e) {} }
+    a.volume = 1; a.muted = false;
+    ALARM.ok = true; kioskBadges();
+    return true;
+  }, function () {
+    ALARM.arming = false; a.volume = 1; a.muted = false;
+    audioBlocked();
+    return false;
+  });
 }
 function ringOn() {
   if (K.alarmOn) return;
   K.alarmOn = true;
   var a = alarmEl();
   try { a.currentTime = 0; } catch (e) {}
-  level(a, true);
-  if (a.paused) armAudio();
+  a.muted = false; a.volume = 1;
+  a.play().then(function () { ALARM.ok = true; kioskBadges(); }, audioBlocked);
   clearInterval(K.vib);
-  var buzz = function () { if (navigator.vibrate) navigator.vibrate([700, 250, 700, 250]); };
+  var buzz = function () { if (navigator.vibrate) try { navigator.vibrate([700, 250, 700, 250]); } catch (e) {} };
   buzz();
   K.vib = setInterval(buzz, 2000);
   fullyAlarm();
@@ -2070,9 +2131,9 @@ function ringOff() {
   clearTimeout(K.testTimer);
   if (!K.alarmOn) return;
   K.alarmOn = false;
-  if (ALARM.el) level(ALARM.el, false);
+  if (ALARM.el) { ALARM.el.pause(); try { ALARM.el.currentTime = 0; } catch (e) {} }
   clearInterval(K.vib); K.vib = 0;
-  if (navigator.vibrate) navigator.vibrate(0);
+  if (navigator.vibrate) try { navigator.vibrate(0); } catch (e) {}
   kioskBadges();
 }
 /** هل الجولة الحالية ما زالت تحتاج الجرس */
@@ -2096,7 +2157,7 @@ function startPolling() {
   K.timer = setInterval(pollKiosk, 6000);
 }
 function kioskState() {
-  return { armed: !!(ALARM.ok && ALARM.el && !ALARM.el.paused), vis: !document.hidden, ring: K.alarmOn,
+  return { armed: !!ALARM.ok, vis: !document.hidden, ring: K.alarmOn,
            bat: BAT ? BAT.level : null, chg: BAT ? BAT.charging : null };
 }
 function pollKiosk() {
@@ -2163,7 +2224,7 @@ function kioskBadges() {
   if (!box) return;
   var out = [];
   out.push(K.net ? ['ok', 'متصل بالنظام'] : ['bad', 'لا يوجد اتصال بالإنترنت — تتم إعادة المحاولة']);
-  out.push(ALARM.ok && ALARM.el && !ALARM.el.paused ? ['ok', 'الصوت مفعّل'] : ['bad', 'المس الشاشة لتفعيل الصوت']);
+  out.push(ALARM.ok ? ['ok', 'الصوت جاهز للإنذار'] : ['bad', 'المس الشاشة لتفعيل الصوت']);
   if (BAT) out.push(BAT.charging ? ['ok', 'على الشاحن ' + Math.round(BAT.level * 100) + '%'] : [BAT.level < 0.3 ? 'bad' : 'warn', 'ليس على الشاحن ' + Math.round(BAT.level * 100) + '%']);
   box.innerHTML = out.map(function (b) { return '<span class="kb ' + b[0] + '">' + esc(b[1]) + '</span>'; }).join('');
 }
@@ -2386,7 +2447,6 @@ function kioskAuth() {
   ringOff(); stopCamera();
   clearInterval(K.timer); clearInterval(K.clock); clearTimeout(K.panelTimer);
   K.round = null; K.pick = null; K.panel = null; K.mode = 'auth';
-  if (ALARM.el && !ALARM.el.paused) { ALARM.ok = false; ALARM.el.pause(); }
   K.el.className = 'idle auth';
   K.el.innerHTML = '<img src="icons/logo.png" alt="" width="88" height="88"><h1>' + esc(dev.name || 'هاتف القسم') + '</h1>' +
     '<p>هذا الهاتف مخصص لوضع القسم.<br>يلزم تسجيل دخول حساب القسم (لدى الإدارة) لتشغيله.</p>' +
