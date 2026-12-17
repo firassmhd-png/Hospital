@@ -52,7 +52,7 @@ var MEMO = {}, INFLIGHT = {}, QUEUE = [], READ_MODE = 'swr', MAX_AGE = 5 * 60000
 function post(action, payload) {
   return fetch(CFG.apiUrl, { method: 'POST', body: JSON.stringify({ action: action, payload: payload || {}, token: S.token }) })
     .then(function (r) { return r.json(); })
-    .catch(function () { return { ok: false, error: 'تعذر الاتصال، تحقق من الإنترنت' }; })
+    .catch(function () { return { ok: false, error: 'تعذر الاتصال، تحقق من الإنترنت', code: 'NET' }; })
     .then(function (res) {
       res = res || { ok: false, error: 'لا يوجد رد من الخادم' };
       if (res.rev) noteRev(res.rev);
@@ -69,7 +69,10 @@ function noteRev(r) {
 
 function authLost() {
   store.set(''); S.token = ''; S.me = null; MEMO = {}; clearSaved();
-  closeSheet(); showLogin();
+  closeSheet();
+  // هاتف القسم لا يعود لشاشة الدخول العادية أبداً: يبقى مقفلاً حتى يُدخَل حساب القسم من جديد
+  if (deptDevice()) return kioskAuth();
+  showLogin();
 }
 
 /** للعمليات (حفظ، اعتماد، رفض...) ولقراءات خاصة لا تُحفظ */
@@ -187,7 +190,7 @@ function showFresh(on) {
 }
 
 function pollRev() {
-  if (!S.token || !S.me || document.hidden) return;
+  if (!S.token || !S.me || document.hidden || S.me.user.role === 'dept') return;
   post('rev').then(function (res) {
     if (!res.ok || !S.me) return;
     noteRev(res.data);
@@ -225,6 +228,71 @@ function toast(msg, type) {
   $('#toasts').appendChild(t);
   setTimeout(function () { t.style.opacity = 0; setTimeout(function () { t.remove(); }, 300); }, 3400);
 }
+
+/* ==========================================================================
+   الأصوات: تُولَّد داخل التطبيق (بدون ملفات خارجية)
+   notify = نغمة الإشعارات المميزة (ثلاث نغمات صاعدة مرتين ثم نغمة ختامية عالية)
+   alarm  = صفارة إنذار وضع القسم (نغمتان متناوبتان صاعدتان، تُسمع من بعيد)
+   ========================================================================== */
+var SND = (function () {
+  var RATE = 22050, urls = {}, NAMES = { notify: 'nurse-alert.wav', alarm: 'nurse-alarm.wav' };
+  /** موجة غنية بالتوافقيات الفردية: أعلى وأوضح بكثير من الموجة الجيبية البسيطة */
+  function rich(ph) { return Math.sin(ph) + 0.45 * Math.sin(3 * ph) + 0.25 * Math.sin(5 * ph) + 0.12 * Math.sin(7 * ph); }
+  function tone(buf, start, dur, f0, f1, decay) {
+    var a = Math.floor(start * RATE), n = Math.floor(dur * RATE), ph = 0;
+    for (var i = 0; i < n && a + i < buf.length; i++) {
+      var t = i / RATE, f = f0 + (f1 - f0) * (t / dur);
+      ph += 2 * Math.PI * f / RATE;
+      var env = Math.min(1, t / 0.005) * Math.min(1, (dur - t) / 0.012);
+      if (decay) env *= Math.exp(-t * decay);
+      buf[a + i] += env * rich(ph);
+    }
+  }
+  function build(kind) {
+    var buf;
+    if (kind === 'alarm') {
+      buf = new Float32Array(Math.round(1.6 * RATE));
+      for (var k = 0; k < 4; k++) k % 2 ? tone(buf, k * 0.4, 0.4, 740, 800) : tone(buf, k * 0.4, 0.4, 1046, 1175);
+    } else {
+      buf = new Float32Array(Math.round(1.6 * RATE));
+      [[0, 784], [0.12, 988], [0.24, 1319], [0.46, 784], [0.58, 988], [0.7, 1319]].forEach(function (s) { tone(buf, s[0], 0.17, s[1], s[1], 7); });
+      tone(buf, 0.9, 0.65, 1568, 1568, 4);
+    }
+    // تكبير ثم ضغط ناعم: أعلى صوت ممكن دون تشويه
+    var peak = 0, i;
+    for (i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i]));
+    var g = peak ? 1 / peak : 1, k2 = 2.4, norm = Math.tanh(k2);
+    for (i = 0; i < buf.length; i++) buf[i] = Math.tanh(k2 * buf[i] * g) / norm * 0.98;
+    return wav(buf);
+  }
+  function wav(buf) {
+    var n = buf.length, ab = new ArrayBuffer(44 + n * 2), v = new DataView(ab);
+    var str = function (o, s) { for (var j = 0; j < s.length; j++) v.setUint8(o + j, s.charCodeAt(j)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, RATE, true);
+    v.setUint32(28, RATE * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    for (var j = 0; j < n; j++) v.setInt16(44 + j * 2, Math.max(-1, Math.min(1, buf[j])) * 32767, true);
+    return new Blob([ab], { type: 'audio/wav' });
+  }
+  function url(kind) { return urls[kind] || (urls[kind] = URL.createObjectURL(build(kind))); }
+  var last = 0;
+  return {
+    url: url,
+    /** يُشغَّل مرة واحدة (لا يتكرر أكثر من مرة كل ثانيتين) */
+    play: function (kind) {
+      if (Date.now() - last < 2000) return;
+      last = Date.now();
+      try { var a = new Audio(url(kind)); a.volume = 1; a.play().catch(function () {}); } catch (e) {}
+    },
+    /** تنزيل النغمة إلى الهاتف لاختيارها كنغمة إشعارات التطبيق من إعدادات الهاتف */
+    download: function (kind) {
+      var a = document.createElement('a');
+      a.href = url(kind); a.download = NAMES[kind];
+      document.body.appendChild(a); a.click(); a.remove();
+      toast('تم تنزيل النغمة ' + NAMES[kind], 'ok');
+    }
+  };
+})();
 
 /* ========== النوافذ السفلية ========== */
 function openSheet(html, bind, locked) {
@@ -272,6 +340,16 @@ function waLink(phone, text) {
 
 function credsSheet(res) {
   var u = res.user;
+  if (res.dept) {
+    // حساب هاتف القسم: يُدخله المدير بنفسه على هاتف القسم، فلا يُرسل لأحد
+    openSheet('<h2>بيانات حساب هاتف القسم</h2><p class="mute">' + esc(u.label || u.name) + ' — تظهر مرة واحدة فقط. احتفظ بها لدى الإدارة ولا تعطها لأحد في القسم.</p>' +
+      '<label class="f">اسم الدخول</label><div class="creds ltr">' + esc(u.login) + '</div>' +
+      '<label class="f">كلمة مرور القسم</label><div class="creds ltr">' + esc(res.password) + '</div>' +
+      '<p class="note">سجّل الدخول بهذه البيانات على هاتف القسم، فيعمل وضع القسم فوراً ولا يمكن الخروج منه إلا بكلمة المرور هذه أو من حسابك.</p>' +
+      '<div class="actions"><button class="btn soft" data-x>تم، حفظتها</button></div>',
+      function (el) { $('[data-x]', el).onclick = function () { closeSheet(); render(true); }; }, true);
+    return;
+  }
   var text = 'بيانات الدخول إلى نظام جداول التمريض\nاسم الدخول: ' + u.login + '\nكلمة المرور المؤقتة: ' + res.password;
   openSheet('<h2>تم صرف كلمة المرور</h2><p class="mute">' + esc(u.name) + ' — تظهر مرة واحدة فقط، أرسلها الآن.</p>' +
     '<label class="f">اسم الدخول</label><div class="creds">' + esc(u.login) + '</div>' +
@@ -292,7 +370,11 @@ window.addEventListener('appinstalled', function () {
 });
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch(function (e) { console.error(e); });
-  navigator.serviceWorker.addEventListener('message', function (e) { if (e.data === 'push') { pollRev(); if (K.el && K.ctx) pollKiosk(); } });
+  navigator.serviceWorker.addEventListener('message', function (e) {
+    if (e.data !== 'push') return;
+    if (K.el) return pollKiosk();   // هاتف القسم: الإنذار يُعرض فوراً دون انتظار الفحص التالي
+    refreshBadges();                // غيره: يُحدَّث عدد الإشعارات وتُسمع النغمة المميزة
+  });
 }
 
 function install() {
@@ -457,16 +539,47 @@ var BIO_KEY = 'nurse_bio_login';
 function bioLocal() { try { return JSON.parse(localStorage.getItem(BIO_KEY) || 'null'); } catch (e) { return null; } }
 function setBioLocal(v) { try { v ? localStorage.setItem(BIO_KEY, JSON.stringify(v)) : localStorage.removeItem(BIO_KEY); } catch (e) {} }
 
+/* ========== هاتف القسم: تعليم الجهاز، وبصمة محلية لكلمة مرور القسم ========== */
+var DEPT_KEY = 'nurse_dept_device', DEPT_PW = 'nurse_dept_pw';
+/** يبقى الهاتف «هاتف قسم» حتى يُسجَّل الخروج من لوحته المفتوحة، فلا تظهر عليه شاشة الدخول العادية */
+function deptDevice() { try { return JSON.parse(localStorage.getItem(DEPT_KEY) || 'null'); } catch (e) { return null; } }
+function setDeptDevice(v) { try { v ? localStorage.setItem(DEPT_KEY, JSON.stringify(v)) : localStorage.removeItem(DEPT_KEY); } catch (e) {} }
+
+function hexOf(buf) { return [].map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
+/** PBKDF2: لفتح اللوحة بكلمة مرور القسم حتى لو انقطع الإنترنت. كلمة المرور نفسها لا تُحفظ */
+function pwDigest(pw, salt) {
+  var enc = new TextEncoder();
+  return crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveBits']).then(function (k) {
+    return crypto.subtle.deriveBits({ name: 'PBKDF2', salt: enc.encode(salt), iterations: 150000, hash: 'SHA-256' }, k, 256);
+  }).then(hexOf);
+}
+function rememberDeptPw(pw) {
+  if (!window.crypto || !crypto.subtle || !pw) return;
+  var salt = hexOf(crypto.getRandomValues(new Uint8Array(16)));
+  pwDigest(pw, salt).then(function (h) { try { localStorage.setItem(DEPT_PW, JSON.stringify({ s: salt, h: h })); } catch (e) {} }, function () {});
+}
+function checkDeptPwOffline(pw) {
+  var saved = null;
+  try { saved = JSON.parse(localStorage.getItem(DEPT_PW) || 'null'); } catch (e) {}
+  if (!saved || !window.crypto || !crypto.subtle) return Promise.resolve(false);
+  return pwDigest(pw, saved.s).then(function (h) { return h === saved.h; }, function () { return false; });
+}
+
 /* ========== الدخول ========== */
-function loginDone(r) {
+function loginDone(r, password) {
   S.token = r.token; store.set(r.token);
   MEMO = {}; clearSaved();
   S.meRev = S.rev;
+  if (r.me.user.role === 'dept') {
+    setDeptDevice({ login: r.me.user.login, name: r.me.user.label || r.me.user.name });
+    rememberDeptPw(password);
+  }
   enter(r.me);
 }
 
 function showLogin() {
   clearInterval(S.poll);
+  if (deptDevice()) return kioskAuth();
   var local = bioLocal();
   $('#app').innerHTML = '<div class="login"><div class="head"><div class="logo3d"><img src="icons/logo.png" alt="" width="120" height="120"></div><h1>' + HOSPITAL + '</h1><p>جداول التمريض · الإدارة · المشرفون · التمريض</p></div>' +
     '<form><h2 class="login-title">تسجيل الدخول</h2>' +
@@ -479,8 +592,9 @@ function showLogin() {
   form.onsubmit = function (e) {
     e.preventDefault();
     var btn = $('button:not([type])', form);
+    var pw = form.password.value;
     run(btn, function () {
-      return call('login', { login: form.login.value, password: form.password.value }).then(loginDone);
+      return call('login', { login: form.login.value, password: pw }).then(function (r) { loginDone(r, pw); });
     });
   };
   if (!local) return;
@@ -536,17 +650,20 @@ function passwordSheet(forced) {
 /* ========== الهيكل والتنقل ========== */
 var TABS = {
   nurse:      [['home','الرئيسية','home'], ['mine','جدولي','cal'], ['alerts','الإشعارات','bell'], ['account','حسابي','user']],
-  supervisor: [['home','الرئيسية','home'], ['requests','الطلبات','inbox'], ['attend','الحضور','clip'], ['team','فريقي','users'], ['reports','التقارير','chart'], ['account','حسابي','user']],
+  supervisor: [['home','الرئيسية','home'], ['requests','الطلبات','inbox'], ['attend','الحضور','clip'], ['team','فريقي','users'], ['account','حسابي','user']],
   admin:      [['home','الرئيسية','home'], ['requests','الاعتمادات','check'], ['roster','الجداول','cal'], ['reports','التقارير','chart'], ['sups','المشرفون','users'], ['account','المزيد','cog']]
 };
-var ROLE = { admin: 'الإدارة العامة', supervisor: 'مشرف', nurse: 'تمريض' };
+var ROLE = { admin: 'الإدارة العامة', supervisor: 'مشرف', nurse: 'تمريض', dept: 'هاتف القسم' };
 var SHARED_VIEWS = { alerts: 1, account: 1, reports: 1 };
 
 function enter(me) {
+  if (me.user.role === 'dept') return enterDept(me);
+  try { localStorage.removeItem('nurse_kiosk'); } catch (e) {}   // وضع القسم القديم داخل حساب المشرف أُلغي
   S.me = me; S.tab = 'home';
   S.ctx = { month: me.window.targetMonth, date: me.window.today, filter: 'wait', seg: 'list', attendSeg: 'day',
     rosterSeg: 'cal', capShift: 'D', reportMonth: me.window.currentMonth,
-    rType: 'approved', rMonth: me.window.currentMonth, rSup: '' };
+    rType: 'approved', rMonth: me.window.currentMonth, rSup: '',
+    rPeriod: 'month', rFrom: me.window.currentMonth + '-01', rTo: me.window.today, rNurse: '', supSeg: 'list' };
   shell();
   if (me.user.mustChange) { $('#view').innerHTML = ''; return passwordSheet(true); }
   render();
@@ -554,7 +671,18 @@ function enter(me) {
   clearInterval(S.poll);
   S.poll = setInterval(pollRev, 20000);
   if (pushOn() && me.pushKey) syncPush().catch(function (e) { console.error(e); });
-  if (me.user.role === 'supervisor' && kioskFlag()) openKiosk();
+}
+
+/** حساب القسم: لا واجهة غير وضع القسم */
+function enterDept(me) {
+  S.me = me;
+  clearInterval(S.poll);
+  closeSheet();
+  $('#app').innerHTML = '';
+  setDeptDevice({ login: me.user.login, name: me.user.label || me.user.name });
+  saveSoon();
+  openKiosk();
+  if (pushOn() && me.pushKey) syncPush().catch(function (e) { console.error(e); });
 }
 
 function shell() {
@@ -589,7 +717,7 @@ function paintNav() {
   });
   var old = document.querySelectorAll('.top .badge, nav .badge');
   old.forEach(function (x) { x.remove(); });
-  if (S.me.unread) {
+  if (S.me.unread && $('#bell')) {
     var html = '<span class="badge">' + S.me.unread + '</span>';
     $('#bell').insertAdjacentHTML('beforeend', html);
     var nb = $('nav [data-tab="alerts"]');
@@ -598,7 +726,7 @@ function paintNav() {
 }
 
 function refreshBadges() {
-  if (!S.token || !S.me) return;
+  if (!S.token || !S.me || S.me.user.role === 'dept') return;
   post('me').then(function (res) {
     if (!S.me) return;
     if (!res.ok) { if (res.code === 'AUTH') authLost(); return; }
@@ -618,7 +746,7 @@ function applyMe(me, rev) {
     shell(); render(true); return;
   }
   paintNav();
-  if (more) toast('لديك إشعار جديد', 'ok');
+  if (more) { toast('لديك إشعار جديد', 'ok'); SND.play('notify'); }
   if (winChanged) softRepaint();
 }
 
@@ -720,6 +848,7 @@ function accountView(paint, pin) {
   html += '<div class="card between"><div><b>إشعارات هذا الهاتف</b><p class="mute">' + (pushOn() ? 'مفعلة، وتصل حتى بعد تسجيل الخروج' : 'غير مفعلة') +
     '</p></div><button class="switch ' + (pushOn() ? 'on' : '') + '" id="pushSw" aria-label="إشعارات الهاتف"></button></div>' +
     (pushOn() ? '<button class="btn soft block" id="pushTest" style="margin-bottom:10px">' + icon('bell') + 'إرسال إشعار تجريبي لهذا الهاتف</button>' : '') +
+    toneCard() +
     '<div class="card between" id="bioCard" hidden><div><b>' + icon('finger') + ' الدخول بالبصمة</b><p class="mute">' +
     (bioHere ? 'مفعّل على هذا الهاتف. لن تحتاج لكتابة كلمة المرور.' : 'ادخل ببصمة إصبعك بدل كلمة المرور على هذا الهاتف.') +
     '</p></div><button class="switch ' + (bioHere ? 'on' : '') + '" id="bioSw" aria-label="الدخول بالبصمة"></button></div>' + installButton('soft');
@@ -738,6 +867,7 @@ function accountView(paint, pin) {
     $('#pushSw', v).onclick = function () { pushOn() ? disablePush() : enablePush(); };
     var pt = $('#pushTest', v);
     if (pt) pt.onclick = function () { run(pt, testPush); };
+    bindTone(v);
     bindSetup(v);
     bindBioLogin(v, bioHere);
     $('#out', v).onclick = function () {
@@ -757,6 +887,25 @@ function accountView(paint, pin) {
     };
     on(v, 'go', function (where) { where === 'audit' ? auditSheet() : absenceSheet(); });
   });
+}
+
+/**
+ * نغمة الإشعارات المميزة.
+ * داخل التطبيق تُسمع تلقائياً مع كل إشعار جديد. وللإشعارات والتطبيق مغلق: أندرويد لا يسمح لأي موقع أو تطبيق ويب
+ * بتغيير نغمة إشعاراته برمجياً، لذلك تُنزَّل النغمة إلى الهاتف وتُختار مرة واحدة من إعداداته.
+ */
+function toneCard() {
+  return '<div class="card tone-card"><div class="row"><div class="avatar warmth">' + icon('bell') + '</div><div class="grow"><b>نغمة الإشعارات المميزة</b>' +
+    '<p class="mute">نغمة عالية وواضحة تُسمع مع كل إشعار داخل التطبيق.</p></div></div>' +
+    '<div class="actions"><button class="btn soft sm" data-tone="play">' + icon('bell') + 'استماع</button>' +
+    '<button class="btn sm" data-tone="get">' + icon('download') + 'تنزيلها إلى الهاتف</button></div>' +
+    '<details class="howto"><summary>اجعلها نغمة إشعارات التطبيق والهاتف مقفل (مرة واحدة)</summary>' +
+    '<p class="note">١. اضغط «تنزيلها إلى الهاتف».<br>٢. انقل الملف <b class="ltr">nurse-alert.wav</b> من «التنزيلات» إلى مجلد <b>Notifications</b> (بتطبيق الملفات).<br>' +
+    '٣. الإعدادات ← التطبيقات ← <b>جداول التمريض</b> (أو Chrome) ← الإشعارات ← اضغط نوع الإشعارات ← الصوت ← اختر <b>nurse-alert</b>.<br>' +
+    '٤. في نفس الصفحة: اجعل الأهمية «عاجلة / صوت ونافذة منبثقة»، وفعّل «تجاوز وضع عدم الإزعاج» إن وُجد.</p></details></div>';
+}
+function bindTone(v) {
+  on(v, 'tone', function (what) { what === 'get' ? SND.download('notify') : SND.play('notify'); });
 }
 
 /** تفعيل أو إيقاف الدخول بالبصمة على هذا الهاتف */
@@ -941,8 +1090,7 @@ VIEWS['supervisor.home'] = function (paint) {
       '<div class="stats"><button class="stat" data-f="wait"><b>' + n(['PENDING_SUP']) + '</b><span>بانتظارك</span></button>' +
       '<button class="stat" data-f="notify"><b>' + n(['APPROVED','ADMIN_REJECTED']) + '</b><span>أبلغ الممرض</span></button>' +
       '<button class="stat" data-f="all"><b>' + n(['PENDING_ADMIN']) + '</b><span>لدى الإدارة</span></button></div>';
-    html += '<button class="btn block kiosk-btn" data-kiosk style="margin-bottom:12px">' + icon('alarm') + 'تشغيل وضع القسم (هاتف إثبات الحضور)</button>';
-    html += quick('data-msg', 'send', 'إرسال رسالة', 'لفريقك أو للإدارة') + quick('data-go="reports"', 'chart', 'التقارير', 'الجداول المعتمدة والمرفوضة والحضور وغيرها');
+    html += quick('data-msg', 'send', 'إرسال رسالة', 'لفريقك أو للإدارة');
     if (SHIFT_KEYS.every(function (k) { return caps[k].every(function (c) { return !c; }); })) html += '<div class="card"><b>حدد أعداد التمريض أولاً</b><p class="mute">لن يستطيع الممرضون التسجيل قبل تحديد السعة.</p><div class="actions"><button class="btn" data-go="cap">تحديد السعة</button></div></div>';
     var sent = all.filter(function (s) { return s.month === w.targetMonth; }).map(function (s) { return s.nurseId; });
     var missing = team.filter(function (t) { return t.active && sent.indexOf(t.id) === -1; });
@@ -950,7 +1098,6 @@ VIEWS['supervisor.home'] = function (paint) {
       missing.map(function (m) { return '<span>' + esc(m.name) + '</span>'; }).join('') + '</div></div>';
     paint(setupCards() + html, function (v) {
       bindSetup(v);
-      $('[data-kiosk]', v).onclick = startKiosk;
       $('[data-msg]', v).onclick = function () {
         messageSheet([['team', 'كل فريقي'], ['admins', 'الإدارة']].concat(team.filter(function (t) { return t.active; }).map(function (t) { return [t.id, t.name]; })));
       };
@@ -1041,16 +1188,13 @@ function requestsView(paint, isAdmin) {
 VIEWS['supervisor.requests'] = function (p) { requestsView(p, false); };
 VIEWS['admin.requests'] = function (p) { requestsView(p, true); };
 
-var ATTEND_TABS = [['day', 'تسجيل الحضور'], ['report', 'التقرير الشهري']];
-
+/* التقارير (ومنها التقرير الشهري للحضور) للإدارة فقط؛ المشرف يسجّل الحضور يوماً بيوم */
 VIEWS['supervisor.attend'] = function (paint) {
-  var bindTabs = function (v) { on(v, 'seg', function (x) { S.ctx.attendSeg = x; render(); }); };
-  if (S.ctx.attendSeg === 'report') return reportView(paint, seg(ATTEND_TABS, 'report'), bindTabs);
   var date = S.ctx.date;
   read('dayAttendance', { date: date }).then(function (d) {
     var month = date.slice(0, 7);
     var waiting = d.list.filter(function (n) { return !n.recorded; });
-    var html = seg(ATTEND_TABS, 'day') + '<div class="card"><label class="f" style="margin:0">التاريخ<input type="date" id="date" value="' + date + '"></label>' +
+    var html = '<div class="card"><label class="f" style="margin:0">التاريخ<input type="date" id="date" value="' + date + '"></label>' +
       '<div class="between" style="margin-top:10px"><h2>' + WD[wd(month, Number(date.slice(8)))] + '</h2>' +
       '<span class="chip ' + (d.list.length && !waiting.length ? 'ok' : 'warn') + '">سُجل ' + (d.list.length - waiting.length) + ' من ' + d.list.length + '</span></div></div>' +
       (!d.canEdit ? '<p class="note warn" style="margin-bottom:12px">يمكن تسجيل الحضور عند حلول اليوم فقط.</p>' : '') +
@@ -1071,7 +1215,6 @@ VIEWS['supervisor.attend'] = function (paint) {
         return '<div class="card"><div class="between"><div><b>' + esc(x.name) + '</b><p class="mute">' + esc(x.title) + (x.note ? ' — ' + esc(x.note) : '') + '</p></div>' + shiftChip(x.shift) + '</div></div>';
       }).join('') : '');
     paint(html, function (v) {
-      bindTabs(v);
       $('#date', v).onchange = function () { if (this.value) { S.ctx.date = this.value; render(); } };
       var saveMarks = function (marks) {
         return call('saveAttendance', { date: date, marks: marks })
@@ -1190,9 +1333,9 @@ function memberForm(kind, u) {
     '<button class="btn block">' + (u ? 'حفظ' : 'إضافة وصرف كلمة مرور') + '</button></form>' +
     (finger ? '<div class="card bio-box" id="bioBox"><div class="row"><div class="avatar">' + icon('finger') + '</div><div class="grow"><b>بصمة إثبات الحضور</b><p class="mute">' +
       (u.bioEnrolled ? '✓ مسجلة على هاتف القسم' : 'لم تُسجَّل بعد على هاتف القسم') + '</p></div></div>' +
-      '<p class="note">١. أضف بصمة الموظفة أولاً في إعدادات هاتف القسم (الأمان ← بصمة الإصبع).<br>٢. افتح هذه النافذة <b>على هاتف القسم نفسه</b> واضغط الزر، ثم تضع الموظفة إصبعها.</p>' +
-      '<div class="actions"><button type="button" class="btn" data-enroll>' + icon('finger') + (u.bioEnrolled ? 'إعادة تسجيل البصمة' : 'تسجيل البصمة على هذا الهاتف') + '</button>' +
-      (u.bioEnrolled ? '<button type="button" class="btn danger" data-unenroll>حذف</button>' : '') + '</div></div>' : '') +
+      '<p class="note">تُسجَّل البصمة على <b>هاتف القسم نفسه</b>:<br>١. أضف بصمة الموظفة في إعدادات هاتف القسم (الأمان ← بصمة الإصبع).<br>' +
+      '٢. في وضع القسم اضغط زر القفل ' + icon('lock') + ' ← كلمة مرور القسم ← «بصمات الموظفات» ← اسمها ← تضع إصبعها.</p>' +
+      (u.bioEnrolled ? '<div class="actions"><button type="button" class="btn danger" data-unenroll>حذف البصمة المسجلة</button></div>' : '') + '</div>' : '') +
     (u ? '<div class="actions"><button class="btn soft" data-reset>كلمة مرور جديدة</button><button class="btn ' + (u.active ? 'danger' : 'green') + '" data-toggle>' +
       (u.active ? 'إيقاف الحساب' : 'تفعيل الحساب') + '</button></div>' : ''),
     function (el) {
@@ -1224,45 +1367,23 @@ function memberForm(kind, u) {
               if (r.password) return credsSheet(r);
               closeSheet(); toast('تم الحفظ', 'ok'); render(true);
               if (!isSup && f.pm.value === 'finger' && !(u && u.proofMode === 'finger')) {
-                toast('افتح بيانات الموظفة على هاتف القسم لتسجيل بصمتها', 'ok');
+                toast('سجّل بصمتها الآن من هاتف القسم: زر القفل ← بصمات الموظفات', 'ok');
               }
             });
         });
       };
-      if (finger) bindEnroll(el, u);
+      var del = $('[data-unenroll]', el);
+      if (del) del.onclick = function () {
+        run(del, function () {
+          return call('bioRemove', { purpose: 'presence', nurseId: u.id }).then(function () { closeSheet(); toast('حُذفت البصمة', 'ok'); render(true); });
+        });
+      };
       if (!u) return;
       $('[data-reset]', el).onclick = function () { run(this, function () { return call('resetPassword', { userId: u.id }).then(credsSheet); }); };
       $('[data-toggle]', el).onclick = function () {
         run(this, function () { return call('toggleUser', { userId: u.id }).then(function () { closeSheet(); toast('تم التحديث', 'ok'); render(true); }); });
       };
     });
-}
-
-/** تسجيل بصمة موظفة على هاتف القسم لإثبات الحضور */
-function bindEnroll(el, u) {
-  var btn = $('[data-enroll]', el), del = $('[data-unenroll]', el);
-  if (del) del.onclick = function () {
-    run(del, function () {
-      return call('bioRemove', { purpose: 'presence', nurseId: u.id }).then(function () { closeSheet(); toast('حُذفت البصمة', 'ok'); render(true); });
-    });
-  };
-  bioAvailable().then(function (ok) {
-    if (!ok) {
-      btn.disabled = true;
-      $('#bioBox', el).insertAdjacentHTML('beforeend', '<p class="note warn">هذا الهاتف أو المتصفح لا يدعم البصمة. استخدم هاتف القسم (أندرويد ببصمة إصبع، Chrome).</p>');
-      return;
-    }
-    var st = prefetch('bioRegisterStart', { purpose: 'presence', nurseId: u.id });
-    btn.onclick = function () {
-      var create = function (opt) {
-        return bioCreate(opt).then(function (data) {
-          return call('bioRegister', data).then(function () { closeSheet(); toast('تم تسجيل بصمة ' + u.name + ' على هذا الهاتف', 'ok'); render(true); });
-        }, function (e) { toast(bioError(e), 'bad'); st = prefetch('bioRegisterStart', { purpose: 'presence', nurseId: u.id }); });
-      };
-      if (ready(st)) { var o = st.res.data; st = null; return run(btn, function () { return create(o); }); }
-      run(btn, function () { return call('bioRegisterStart', { purpose: 'presence', nurseId: u.id }).then(create); });
-    };
-  });
 }
 
 function memberList(list, kind) {
@@ -1328,8 +1449,11 @@ VIEWS['supervisor.team'] = function (paint) {
 /* ========== الإدارة ========== */
 VIEWS['admin.home'] = function (paint) {
   var w = S.me.window;
-  Promise.all([read('schedules', {}), read('supervisors'), read('absences', { month: w.currentMonth })]).then(function (r) {
-    var all = r[0], sups = r[1], abs = r[2];
+  Promise.all([read('schedules', {}), read('supervisors'), read('absences', { month: w.currentMonth }), read('depts')]).then(function (r) {
+    var all = r[0], sups = r[1], abs = r[2], phones = r[3].list.filter(function (d) { return d.active; });
+    var ready = phones.filter(function (d) { return d.status.online && d.status.armed; }).length;
+    var phoneSub = phones.length ? ready + ' جاهز من ' + phones.length + (ready < phones.length ? ' — يوجد هاتف غير متصل أو صوته غير مفعّل' : ' — كلها متصلة') +
+      (r[3].missing.length ? ' · ' + r[3].missing.length + ' قسم بلا هاتف' : '') : 'لم يُنشأ أي حساب هاتف قسم بعد';
     var pending = all.filter(function (s) { return s.status === 'PENDING_ADMIN'; });
     var nurses = sups.reduce(function (a, s) { return a + s.nurses; }, 0);
     var html = '<div class="card hero"><p>بانتظار اعتمادك</p><div class="big">' + pending.length + ' جدول</div><p>التسجيل ' + (w.open ? 'مفتوح' : 'مغلق') + ' لشهر ' + mName(w.targetMonth) +
@@ -1337,8 +1461,9 @@ VIEWS['admin.home'] = function (paint) {
       '<div class="stats"><div class="stat"><b>' + sups.length + '</b><span>مشرف</span></div><div class="stat"><b>' + nurses + '</b><span>ممرض</span></div>' +
       '<div class="stat"><b>' + abs.length + '</b><span>غياب الشهر</span></div></div>' +
       '<button class="btn block kiosk-btn" data-presence style="margin-bottom:12px">' + icon('alarm') + 'إثبات حضور مفاجئ</button>' +
+      quick('data-phones', 'phone', 'هواتف الأقسام', esc(phoneSub), phones.length && ready === phones.length && !r[3].missing.length ? '' : 'warnq') +
       quick('data-msg', 'send', 'إرسال رسالة', 'للجميع أو للمشرفين أو لقسم') +
-      quick('data-go="reports"', 'chart', 'التقارير', 'معتمدة · مرفوضة · رفضتها الإدارة · الحضور · تصدير Excel') +
+      quick('data-go="reports"', 'chart', 'التقارير', 'سجل بصمات كل موظف · معتمدة · مرفوضة · الحضور · تصدير Excel') +
       '<div class="title-row"><h2>الأقسام — ' + mName(w.targetMonth) + '</h2></div>' +
       sups.map(function (sp) {
         var mine = all.filter(function (s) { return s.supervisorId === sp.id && s.month === w.targetMonth; });
@@ -1355,6 +1480,7 @@ VIEWS['admin.home'] = function (paint) {
           sups.filter(function (x) { return x.active; }).map(function (x) { return [x.id, x.name + ' — ' + x.label]; })));
       };
       $('[data-presence]', v).onclick = presenceSheet;
+      $('[data-phones]', v).onclick = function () { S.ctx.supSeg = 'phones'; go('sups'); };
       on(v, 'go', function (x) { go(x); });
       $('#review', v).onclick = function () { S.ctx.filter = 'wait'; if (pending[0]) S.ctx.month = pending[0].month; go('requests'); };
     });
@@ -1403,14 +1529,163 @@ VIEWS['admin.roster'] = function (paint) {
 };
 
 VIEWS['admin.sups'] = function (paint) {
+  clearInterval(S.deptTimer);
+  var tabs = seg([['list', 'المشرفون'], ['phones', 'هواتف الأقسام']], S.ctx.supSeg).replace(/data-seg/g, 'data-ss');
+  var bindTabs = function (v) { on(v, 'ss', function (x) { S.ctx.supSeg = x; render(); }); };
+  if (S.ctx.supSeg === 'phones') return deptPhonesView(paint, tabs, bindTabs);
   read('supervisors').then(function (list) {
-    paint('<button class="btn block" id="add" style="margin-bottom:12px">' + icon('plus') + 'إضافة مشرف</button><div>' + memberList(list, 'supervisor') + '</div>',
-      function (v) { bindMembers(v, list, 'supervisor'); });
+    paint(tabs + '<button class="btn block" id="add" style="margin-bottom:12px">' + icon('plus') + 'إضافة مشرف</button><div>' + memberList(list, 'supervisor') + '</div>',
+      function (v) { bindTabs(v); bindMembers(v, list, 'supervisor'); });
   });
 };
 
 /* ==========================================================================
-   التقارير (الإدارة والمشرف): عرض، تصدير Excel، طباعة / PDF
+   هواتف الأقسام (للإدارة): حساب مستقل لكل قسم، وحالته المباشرة، وفتحه عن بعد
+   ========================================================================== */
+function agoText(s) {
+  if (s === null || s === undefined) return '';
+  if (s < 90) return s + ' ثانية';
+  if (s < 5400) return Math.round(s / 60) + ' دقيقة';
+  if (s < 172800) return Math.round(s / 3600) + ' ساعة';
+  return Math.round(s / 86400) + ' يوم';
+}
+/** [لون، نص] لحالة هاتف القسم */
+function phoneState(st) {
+  if (!st || st.has === false) return ['bad', 'لا يوجد حساب هاتف لهذا القسم'];
+  if (!st.seen) return ['bad', 'لم يُسجَّل الدخول به على أي هاتف بعد'];
+  if (!st.online) return ['bad', 'غير متصل منذ ' + agoText(st.ago)];
+  if (!st.armed) return ['warn', 'متصل، لكن الصوت غير مفعّل (يحتاج لمسة على الشاشة)'];
+  return ['ok', st.ringing ? 'متصل ويرن الآن' : 'متصل وجاهز، الصوت مفعّل'];
+}
+function phoneExtra(st) {
+  if (!st || !st.online) return '';
+  var out = [];
+  if (st.battery !== null && st.battery !== undefined) out.push('البطارية ' + st.battery + '%' + (st.charging ? ' (على الشاحن)' : st.charging === false ? ' (ليس على الشاحن!)' : ''));
+  if (st.visible === false) out.push('الشاشة مطفأة');
+  return out.join(' · ');
+}
+
+function deptPhonesView(paint, tabs, bindTabs) {
+  Promise.all([read('depts'), read('supervisors')]).then(function (r) {
+    var data = r[0], sups = r[1];
+    var html = tabs + '<button class="btn block" id="addDept" style="margin-bottom:12px">' + icon('plus') + 'إنشاء حساب هاتف قسم</button>' +
+      '<p class="mute" style="margin:0 2px 12px">هاتف القسم يُسجَّل بحسابه الخاص فيعمل على وضع القسم فقط، ولا يُفتح أو يُغلق إلا بكلمة مرور القسم أو من هنا.</p>' +
+      (data.missing.length ? '<div class="card"><b>أقسام بلا هاتف (' + data.missing.length + ')</b><p class="mute">لا يمكن إرسال إثبات حضور مفاجئ لها قبل إنشاء حساب هاتفها.</p><div class="days">' +
+        data.missing.map(function (m) { return '<span>' + esc(m) + '</span>'; }).join('') + '</div></div>' : '') +
+      (data.list.length ? data.list.map(function (d) {
+        var ps = phoneState(d.status), extra = phoneExtra(d.status);
+        return '<div class="card dept-card"><div class="row"><div class="avatar">' + icon('phone') + '</div><div class="grow"><b>' + esc(d.label) + '</b>' +
+          '<p class="mute">' + esc(d.supervisorName) + ' · <span class="ltr">' + esc(d.login) + '</span></p></div>' +
+          (d.active ? '' : '<span class="chip bad">موقوف</span>') + '</div>' +
+          (d.active ? '<p class="note ' + ps[0] + '">' + (ps[0] === 'ok' ? '● ' : '▲ ') + esc(ps[1]) + (extra ? '<br><small>' + esc(extra) + '</small>' : '') + '</p>' : '') +
+          '<div class="actions">' + (d.active ? '<button class="btn sm" data-unlock="' + d.id + '">' + icon('lock') + 'فتح عن بعد</button>' +
+          '<button class="btn soft sm" data-test="' + d.id + '">' + icon('alarm') + 'اختبار الجرس</button>' : '') +
+          '<button class="btn soft sm" data-edit="' + d.id + '">' + icon('cog') + 'إدارة الحساب</button></div></div>';
+      }).join('') : empty('لم يُنشأ أي حساب هاتف قسم بعد', 'phone'));
+    paint(html, function (v) {
+      bindTabs(v);
+      var byId = function (id) { return data.list.filter(function (d) { return d.id === id; })[0]; };
+      $('#addDept', v).onclick = function () { deptForm(null, sups); };
+      on(v, 'edit', function (id) { deptForm(byId(id), sups); });
+      on(v, 'unlock', function (id) { remoteUnlock(byId(id)); });
+      on(v, 'test', function (id, btn) {
+        run(btn, function () {
+          return call('deptCommand', { deptId: id, cmd: 'test' }).then(function (r) {
+            toast(r.status.online ? 'سيرن هاتف القسم 6 ثوانٍ خلال لحظات' : 'هاتف القسم غير متصل الآن، سيرن عند اتصاله خلال 3 دقائق', r.status.online ? 'ok' : 'bad');
+          });
+        });
+      });
+    });
+    // الحالة المباشرة تتحدث كل 15 ثانية ما دامت الشاشة مفتوحة
+    S.deptTimer = setInterval(function () {
+      if (S.tab !== 'sups' || S.ctx.supSeg !== 'phones' || !$('#addDept')) return clearInterval(S.deptTimer);
+      if (document.hidden || $('#sheet-root .veil')) return;
+      delete MEMO[memoKey('depts', {})];
+      render(true);
+    }, 15000);
+  });
+}
+
+function deptForm(d, sups) {
+  var active = sups.filter(function (s) { return s.active || (d && s.id === d.supervisorId); });
+  openSheet('<h2>' + (d ? 'حساب هاتف القسم' : 'حساب هاتف قسم جديد') + '</h2><form>' +
+    '<label class="f">القسم (المشرف)<select name="sup" required><option value="">اختر…</option>' + active.map(function (s) {
+      return '<option value="' + s.id + '"' + (d && d.supervisorId === s.id ? ' selected' : '') + '>' + esc((s.label || '—') + ' — ' + s.name) + '</option>';
+    }).join('') + '</select></label>' +
+    '<label class="f">اسم الدخول (حروف إنجليزية أو أرقام، بدون مسافات)<input name="lg" required dir="ltr" autocapitalize="off" autocomplete="off" pattern="[A-Za-z0-9_.]{3,30}" value="' + esc(d ? d.login : '') + '" placeholder="surgery"></label>' +
+    '<label class="f">اسم يظهر على الهاتف (اختياري)<input name="nm" maxlength="80" value="' + esc(d ? d.name : '') + '"></label>' +
+    '<button class="btn block">' + (d ? 'حفظ' : 'إنشاء الحساب وصرف كلمة المرور') + '</button></form>' +
+    (d ? '<div class="actions"><button class="btn soft" data-reset>كلمة مرور جديدة</button><button class="btn ' + (d.active ? 'danger' : 'green') + '" data-toggle>' +
+      (d.active ? 'إيقاف الحساب' : 'تفعيل الحساب') + '</button></div>' +
+      '<p class="mute" style="margin-top:10px">كلمة المرور الجديدة أو الإيقاف يُخرج هاتف القسم فوراً إلى شاشة «تسجيل دخول القسم» المقفلة (لا يخرج من وضع القسم).</p>' : ''),
+    function (el) {
+      var f = $('form', el);
+      f.onsubmit = function (e) {
+        e.preventDefault();
+        run($('button', f), function () {
+          return call('saveDept', { id: d ? d.id : '', supervisorId: f.sup.value, login: f.lg.value, name: f.nm.value }).then(function (r) {
+            if (r.password) return credsSheet(r);
+            closeSheet(); toast('تم الحفظ', 'ok'); render(true);
+          });
+        });
+      };
+      if (!d) return;
+      $('[data-reset]', el).onclick = function () {
+        var b = this;
+        run(b, function () { return call('resetPassword', { userId: d.id }).then(credsSheet); });
+      };
+      $('[data-toggle]', el).onclick = function () {
+        run(this, function () { return call('toggleUser', { userId: d.id }).then(function () { closeSheet(); toast('تم التحديث', 'ok'); render(true); }); });
+      };
+    });
+}
+
+/** فتح لوحة هاتف القسم عن بعد: بعد التحقق من بصمة المدير على هاتفه هو، أو كلمة مروره */
+function remoteUnlock(d) {
+  var local = bioLocal(), mine = !!(local && local.uid === S.me.user.id);
+  var send = function (extra) {
+    var body = { deptId: d.id, cmd: 'unlock' };
+    Object.keys(extra).forEach(function (k) { body[k] = extra[k]; });
+    return call('deptCommand', body).then(function (r) {
+      closeSheet();
+      toast(r.status.online ? 'تم. ستُفتح لوحة هاتف القسم خلال ثوانٍ لمدة 5 دقائق' : 'أُرسل الأمر، لكن هاتف القسم غير متصل الآن. يُنفَّذ إن اتصل خلال 3 دقائق', r.status.online ? 'ok' : 'bad');
+    });
+  };
+  openSheet('<h2>فتح هاتف القسم عن بعد</h2><p class="mute" style="margin-bottom:12px">' + esc(d.label) +
+    ' — تظهر لوحة هاتف القسم على الهاتف (للخروج من وضع القسم أو تسجيل البصمات أو الإعدادات) لمدة 5 دقائق، ثم تُقفل تلقائياً. يُسجَّل ذلك باسمك في سجل العمليات.</p>' +
+    (mine ? '<button type="button" class="btn bio-btn block" id="stepBio" hidden>' + icon('finger') + '<span>تأكيد ببصمتي<small>' + esc(S.me.user.name) + '</small></span></button>' +
+      '<div class="or" id="stepOr" hidden><span>أو بكلمة المرور</span></div>' : '') +
+    '<form><label class="f">كلمة مرور حسابك<input type="password" name="pw" required autocomplete="current-password"></label>' +
+    '<button class="btn block">' + icon('lock') + 'فتح هاتف القسم</button></form>', function (el) {
+    var f = $('form', el);
+    f.onsubmit = function (e) {
+      e.preventDefault();
+      run($('button', f), function () { return send({ password: f.pw.value }); });
+    };
+    if (!mine) return;
+    bioAvailable().then(function (ok) {
+      var b = $('#stepBio', el);
+      if (!ok || !b) return;
+      b.hidden = false; $('#stepOr', el).hidden = false;
+      var st = prefetch('stepUpStart', { credId: local.credId });
+      b.onclick = function () {
+        var go = function (ch) {
+          st = null;
+          return bioGet(ch, [local.credId]).then(function (a) { return send({ bio: a }); }, function (e) {
+            if (!e || !e.error) toast(bioError(e), 'bad');
+            st = prefetch('stepUpStart', { credId: local.credId });
+          });
+        };
+        if (ready(st)) return run(b, function () { return go(st.res.data.challenge); });
+        run(b, function () { return call('stepUpStart', { credId: local.credId }).then(function (r) { return go(r.challenge); }); });
+      };
+    });
+  });
+}
+
+/* ==========================================================================
+   التقارير (للإدارة فقط): عرض، تصدير Excel، طباعة / PDF
+   تقارير البصمات تقبل شهراً أو فترة محددة (من / إلى)، وتقرير الموظف الواحد يُختار له الموظف
    ========================================================================== */
 function reportMonths() {
   var out = [], m = S.me.window.targetMonth;
@@ -1419,30 +1694,64 @@ function reportMonths() {
 }
 
 VIEWS.reports = function (paint) {
-  var c = S.ctx, isAdmin = S.me.user.role === 'admin', types = S.me.reports || [];
-  if (!types.length) return paint(empty('التقارير غير متاحة', 'chart'));
-  var q = { type: c.rType, month: c.rMonth, supervisorId: isAdmin ? c.rSup : '' };
-  Promise.all([read('report', q), isAdmin ? read('supervisors') : Promise.resolve([])]).then(function (r) {
-    var rep = r[0], sups = r[1];
-    var html = '<div class="card rpt-controls">' +
+  var c = S.ctx, types = S.me.reports || [];
+  if (S.me.user.role !== 'admin' || !types.length) return paint(empty('التقارير متاحة للإدارة فقط', 'chart'));
+  var def = types.filter(function (t) { return t[0] === c.rType; })[0] || types[0];
+  c.rType = def[0];
+  var flags = def[2] || '', period = flags.indexOf('period') > -1, person = flags.indexOf('person') > -1;
+  var range = period && c.rPeriod === 'range';
+  if (range && c.rFrom > c.rTo) { var tmp = c.rFrom; c.rFrom = c.rTo; c.rTo = tmp; }
+  var q = { type: c.rType, month: c.rMonth, supervisorId: c.rSup };
+  if (range) { q.from = c.rFrom; q.to = c.rTo; }
+  if (person) q.nurseId = c.rNurse;
+
+  // كل القراءات تُطلب الآن معاً (طلب واحد للخادم) حتى يتابع التطبيق تحديثها في الخلفية
+  var repP = read('report', q);
+  repP.catch(function () {});   // يُعالَج أدناه
+  Promise.all([read('supervisors'), person ? read('nurseOptions', { supervisorId: c.rSup }) : Promise.resolve([])]).then(function (r) {
+    var sups = r[0], nurses = r[1];
+    var known = !c.rNurse || nurses.some(function (n) { return n.id === c.rNurse; });
+    var controls = '<div class="card rpt-controls">' +
       '<label class="f">نوع التقرير<select id="rType">' + types.map(function (t) {
         return '<option value="' + t[0] + '"' + (t[0] === c.rType ? ' selected' : '') + '>' + esc(t[1]) + '</option>';
-      }).join('') + '</select></label><div class="grid2">' +
-      '<label class="f">الشهر<select id="rMonth">' + reportMonths().map(function (m) {
-        return '<option value="' + m + '"' + (m === c.rMonth ? ' selected' : '') + '>' + mName(m) + '</option>';
       }).join('') + '</select></label>' +
-      (isAdmin ? '<label class="f">القسم<select id="rSup"><option value="">كل الأقسام</option>' + sups.map(function (s) {
+      (period ? seg([['month', 'شهر كامل'], ['range', 'فترة محددة']], range ? 'range' : 'month').replace(/data-seg/g, 'data-pm') : '') +
+      '<div class="grid2">' +
+      (range
+        ? '<label class="f">من تاريخ<input type="date" id="rFrom" value="' + esc(c.rFrom) + '" max="' + esc(S.me.window.today) + '"></label>' +
+          '<label class="f">إلى تاريخ<input type="date" id="rTo" value="' + esc(c.rTo) + '"></label>'
+        : '<label class="f">الشهر<select id="rMonth">' + reportMonths().map(function (m) {
+            return '<option value="' + m + '"' + (m === c.rMonth ? ' selected' : '') + '>' + mName(m) + '</option>';
+          }).join('') + '</select></label>') +
+      '<label class="f">القسم<select id="rSup"><option value="">كل الأقسام</option>' + sups.map(function (s) {
         return '<option value="' + s.id + '"' + (s.id === c.rSup ? ' selected' : '') + '>' + esc((s.label || '—') + ' — ' + s.name) + '</option>';
-      }).join('') + '</select></label>' : '') + '</div>' +
-      '<div class="actions"><button class="btn soft" id="rCsv">' + icon('download') + 'تصدير Excel</button><button class="btn soft" id="rPrint">' + icon('print') + 'طباعة / PDF</button></div></div>' +
-      reportHtml(rep);
-    paint(html, function (v) {
-      $('#rType', v).onchange = function () { c.rType = this.value; render(true); };
-      $('#rMonth', v).onchange = function () { c.rMonth = this.value; render(true); };
-      var sp = $('#rSup', v);
-      if (sp) sp.onchange = function () { c.rSup = this.value; render(true); };
-      $('#rCsv', v).onclick = function () { reportCsv(rep); };
-      $('#rPrint', v).onclick = function () { printReport(rep); };
+      }).join('') + '</select></label></div>' +
+      (person ? '<label class="f">الموظف<select id="rNurse"><option value="">اختر الموظف…</option>' +
+        (known ? '' : '<option value="' + esc(c.rNurse) + '" selected>الموظف المحدد (من قسم آخر)</option>') + nurses.map(function (n) {
+        return '<option value="' + n.id + '"' + (n.id === c.rNurse ? ' selected' : '') + '>' + esc(n.name + ' — ' + n.label + (n.proofMode === 'finger' ? ' · بصمة' : '') + (n.active ? '' : ' (موقوف)')) + '</option>';
+      }).join('') + '</select></label>' : '') +
+      '<div class="actions"><button class="btn soft" id="rCsv">' + icon('download') + 'تصدير Excel</button><button class="btn soft" id="rPrint">' + icon('print') + 'طباعة / PDF</button></div></div>';
+
+    var bindControls = function (v, rep) {
+      var again = function () { render(true); };
+      $('#rType', v).onchange = function () { c.rType = this.value; again(); };
+      on(v, 'pm', function (x) { c.rPeriod = x; again(); });
+      var rm = $('#rMonth', v); if (rm) rm.onchange = function () { c.rMonth = this.value; again(); };
+      var rf = $('#rFrom', v); if (rf) rf.onchange = function () { if (this.value) { c.rFrom = this.value; again(); } };
+      var rt = $('#rTo', v); if (rt) rt.onchange = function () { if (this.value) { c.rTo = this.value; again(); } };
+      $('#rSup', v).onchange = function () { c.rSup = this.value; if (person) c.rNurse = ''; again(); };
+      var rn = $('#rNurse', v); if (rn) rn.onchange = function () { c.rNurse = this.value; again(); };
+      $('#rCsv', v).onclick = function () { if (rep) reportCsv(rep); };
+      $('#rPrint', v).onclick = function () { if (rep) printReport(rep); };
+      // الضغط على موظف في الملخص يفتح سجل بصماته المفصّل بنفس الفترة
+      v.querySelectorAll('tr[data-rid]').forEach(function (tr) {
+        tr.onclick = function () { c.rType = 'proofPerson'; c.rNurse = tr.getAttribute('data-rid'); render(); };
+      });
+    };
+    repP.then(function (rep) {
+      paint(controls + reportHtml(rep), function (v) { bindControls(v, rep); });
+    }, function () {
+      paint(controls + empty('تعذر عرض التقرير، غيّر الاختيارات أو أعد المحاولة', 'chart'), function (v) { bindControls(v, null); });
     });
   });
 };
@@ -1453,7 +1762,8 @@ function reportCell(rep, i, v) {
 }
 
 function reportHtml(rep) {
-  return '<div class="rpt"><div class="rpt-head"><div><h2>' + esc(rep.title) + '</h2><p class="mute">' + esc(mName(rep.month)) + ' · ' + esc(rep.scope) + '</p></div>' +
+  var ids = rep.rowIds || null;
+  return '<div class="rpt"><div class="rpt-head"><div><h2>' + esc(rep.title) + '</h2><p class="mute">' + esc(rep.period || mName(rep.month)) + ' · ' + esc(rep.scope) + '</p></div>' +
     '<span class="chip">' + rep.rows.length + ' صف</span></div>' +
     (rep.summary && rep.summary.length ? '<div class="rpt-sum">' + rep.summary.map(function (s) {
       return '<div><b>' + esc(s[1]) + '</b><span>' + esc(s[0]) + '</span></div>';
@@ -1461,9 +1771,10 @@ function reportHtml(rep) {
     (rep.legend ? '<p class="mute rpt-legend">' + esc(rep.legend) + '</p>' : '') +
     (rep.rows.length ? '<div class="tbl-wrap"><table class="tbl' + (rep.wide ? ' wide' : '') + '"><thead><tr>' + rep.cols.map(function (c) {
       return '<th>' + esc(c) + '</th>';
-    }).join('') + '</tr></thead><tbody>' + rep.rows.map(function (row) {
-      return '<tr>' + row.map(function (val, i) { return '<td' + reportCell(rep, i, val) + '>' + esc(val) + '</td>'; }).join('') + '</tr>';
-    }).join('') + '</tbody></table></div>' : empty('لا توجد بيانات لهذا التقرير في هذا الشهر', 'chart')) + '</div>';
+    }).join('') + '</tr></thead><tbody>' + rep.rows.map(function (row, r) {
+      return '<tr' + (ids && ids[r] ? ' data-rid="' + esc(ids[r]) + '" class="link"' : '') + '>' +
+        row.map(function (val, i) { return '<td' + reportCell(rep, i, val) + '>' + esc(val) + '</td>'; }).join('') + '</tr>';
+    }).join('') + '</tbody></table></div>' : empty(rep.needPerson ? 'اختر الموظف من القائمة أعلاه لعرض سجل بصماته' : 'لا توجد بيانات لهذا التقرير في هذه الفترة', 'chart')) + '</div>';
 }
 
 function csvCell(v) {
@@ -1474,12 +1785,12 @@ function csvCell(v) {
 }
 
 function reportCsv(rep) {
-  var lines = [[rep.title], [mName(rep.month) + ' — ' + rep.scope], []].concat([rep.cols], rep.rows);
+  var lines = [[rep.title], [(rep.period || mName(rep.month)) + ' — ' + rep.scope], []].concat([rep.cols], rep.rows);
   if (rep.summary && rep.summary.length) lines = lines.concat([[]], rep.summary);
   if (rep.legend) lines.push([rep.legend]);
   lines.push([HOSPITAL + ' — ' + rep.generatedAt]);
   var text = '﻿' + lines.map(function (r) { return r.map(csvCell).join(','); }).join('\r\n');
-  var name = rep.title.replace(/[\\\/:*?"<>|()]/g, '').replace(/\s+/g, '-') + '-' + rep.month + '.csv';
+  var name = rep.title.replace(/[\\\/:*?"<>|()]/g, '').replace(/\s+/g, '-') + '-' + (rep.fileKey || rep.month) + '.csv';
   var blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
   var file = null;
   try { file = new File([blob], name, { type: 'text/csv' }); } catch (e) {}
@@ -1511,21 +1822,23 @@ function printReport(rep) {
 
 /* ========== إثبات الحضور المفاجئ ========== */
 
-var PROOF_CHIP = { present: ['ok', 'أثبت الحضور'], waiting: ['warn', 'بانتظار الإثبات'], missed: ['bad', 'لم يثبت'], rejected: ['bad', 'صورة مرفوضة'] };
+var PROOF_CHIP = { present: ['ok', 'أثبت الحضور'], waiting: ['warn', 'بانتظار الإثبات'], missed: ['bad', 'لم يثبت'], rejected: ['bad', 'صورة مرفوضة'],
+                   cancelled: ['info', 'أُلغيت الجولة'] };
 var PHOTOS = {};
 
 /* ----- الإدارة: إنشاء جولة ومتابعتها ----- */
 function presenceSheet() {
   call('presenceHome').then(function (h) {
     var opts = h.departments.map(function (d) {
-      return '<option value="' + d.id + '"' + (d.today ? '' : ' disabled') + '>' + esc(d.label) + ' — ' + esc(d.name) + ' (' + d.today + ' مجدول اليوم)</option>';
+      var ph = d.phone || {}, tag = !ph.has ? ' ✕ بلا هاتف قسم' : ph.online ? (ph.armed ? ' ● الهاتف جاهز' : ' ▲ الهاتف صوته غير مفعّل') : ' ▲ الهاتف غير متصل';
+      return '<option value="' + d.id + '"' + (d.today && ph.has ? '' : ' disabled') + '>' + esc(d.label) + ' — ' + esc(d.name) + ' (' + d.today + ' مجدول)' + tag + '</option>';
     }).join('');
     var recent = h.recent.map(function (r) {
       return '<button class="card between" style="width:100%;text-align:right" data-round="' + r.id + '"><div><b>' + esc(r.department) + '</b>' +
         '<p class="mute">' + esc(r.startedAt.slice(0, 16)) + ' · ' + r.minutes + ' د</p></div>' +
-        '<span class="chip ' + (r.open ? 'warn' : r.present === r.expected ? 'ok' : 'bad') + '">' + (r.open ? 'جارية' : '') + ' ' + r.present + '/' + r.expected + '</span></button>';
+        '<span class="chip ' + (r.open ? 'warn' : r.cancelled ? 'info' : r.present === r.expected ? 'ok' : 'bad') + '">' + (r.open ? 'جارية' : r.cancelled ? 'أُلغيت' : '') + ' ' + r.present + '/' + r.expected + '</span></button>';
     }).join('');
-    openSheet('<h2>إثبات حضور مفاجئ</h2><p class="mute" style="margin-bottom:12px">يرن هاتف القسم، ويُطلب فقط من المجدولين اليوم إثبات حضورهم (بالصورة، أو بالبصمة لمن اختارتها).</p>' +
+    openSheet('<h2>إثبات حضور مفاجئ</h2><p class="mute" style="margin-bottom:12px">يرن هاتف القسم بصفارة عالية لا يمكن كتمها، ويُطلب فقط من المجدولين اليوم إثبات حضورهم (بالصورة، أو بالبصمة لمن اختارتها). يسكت الجرس تلقائياً بعد إثبات آخر شخص.</p>' +
       '<form><label class="f">القسم<select name="sup" required>' + opts + '</select></label>' +
       '<label class="f">مدة القبول بالدقائق<input name="min" type="number" inputmode="numeric" min="2" max="120" value="' + h.defaultMinutes + '" required></label>' +
       '<button class="btn block">' + icon('alarm') + 'إرسال الإنذار الآن</button></form>' +
@@ -1535,7 +1848,11 @@ function presenceSheet() {
           e.preventDefault();
           var f = this;
           run($('button', f), function () {
-            return call('startRound', { supervisorId: f.sup.value, minutes: Number(f.min.value) }).then(function (r) { roundSheet(r.id); });
+            return call('startRound', { supervisorId: f.sup.value, minutes: Number(f.min.value) }).then(function (r) {
+              var ps = phoneState(r.phone);
+              if (ps[0] !== 'ok') toast('تنبيه — هاتف القسم: ' + ps[1], 'bad');
+              roundSheet(r.id);
+            });
           });
         };
         on(el, 'round', function (id) { roundSheet(id); });
@@ -1552,6 +1869,13 @@ function roundSheet(id) {
     var present = d.rows.filter(function (x) { return x.state === 'present'; }).length;
     box.innerHTML = '<div class="between"><div><h2>' + esc(r.department) + '</h2><p class="mute">' + esc(r.supervisorName) + ' · ' + esc(r.startedAt.slice(11, 16)) + ' · ' + r.minutes + ' دقيقة</p></div>' +
       '<span class="chip ' + (r.open ? 'warn' : 'info') + '">' + (r.open ? 'متبقي ' + Math.floor(r.secondsLeft / 60) + ':' + pad(r.secondsLeft % 60) : r.cancelled ? 'أُلغيت' : 'انتهت') + '</span></div>' +
+      (function () {
+        // دليل وصول الإنذار: متى رنّ هاتف القسم، وحالته الآن
+        var ps = phoneState(d.phone);
+        return '<p class="note ' + (r.ackAt ? 'ok' : r.open ? 'warn' : 'bad') + '" style="margin-top:10px">' + icon('phone') + ' ' +
+          (r.ackAt ? 'وصل الإنذار لهاتف القسم ورنّ الساعة <span class="ltr">' + esc(r.ackAt.slice(11, 19)) + '</span>' : r.open ? 'بانتظار تأكيد هاتف القسم لوصول الإنذار…' : 'لم يؤكد هاتف القسم وصول الإنذار') +
+          (r.open ? '<br><small>الهاتف الآن: ' + esc(ps[1]) + '</small>' : '') + '</p>';
+      })() +
       '<div class="stats" style="margin:12px 0"><div class="stat"><b>' + present + '</b><span>أثبتوا</span></div><div class="stat"><b>' +
       d.rows.filter(function (x) { return x.state === 'waiting' || x.state === 'missed'; }).length + '</b><span>' + (r.open ? 'بانتظار' : 'لم يثبتوا') + '</span></div><div class="stat"><b>' + d.rows.length + '</b><span>المطلوبون</span></div></div>' +
       d.rows.map(function (x) {
@@ -1609,166 +1933,478 @@ function roundSheet(id) {
   });
 }
 
-/* ----- هاتف القسم (وضع القسم) ----- */
-var K = { el: null, timer: 0, clock: 0, ring: 0, ctx: null, wake: null, round: null, muted: false, ringFor: '', stream: null,
-          pick: null, pin: '', busy: false, idleTimer: 0, exitArm: 0, bio: null };
-function kioskFlag() { try { return localStorage.getItem('nurse_kiosk') === '1'; } catch (e) { return false; } }
-function setKioskFlag(v) { try { v ? localStorage.setItem('nurse_kiosk', '1') : localStorage.removeItem('nurse_kiosk'); } catch (e) {} }
+/* ==========================================================================
+   هاتف القسم — وضع القسم المقفل (حساب القسم فقط)
+   • لا زر خروج ولا كتم: الجرس يسكت وحده بعد إثبات آخر شخص، أو بانتهاء الجولة أو إلغائها.
+   • زر الرجوع محجوز، الشاشة تبقى مضاءة، وأي إعادة تشغيل للتطبيق تعود لوضع القسم مباشرة.
+   • «لوحة هاتف القسم» (الخروج، البصمات، الإعدادات) لا تُفتح إلا بكلمة مرور القسم أو من حساب الإدارة عن بعد.
+   • مع «تثبيت الشاشة» في أندرويد لا يمكن مغادرة التطبيق إطلاقاً (دليل التركيب).
+   ========================================================================== */
+var K = { el: null, timer: 0, clock: 0, round: null, pick: null, pin: '', busy: false, idleTimer: 0, bio: null, stream: null, camErr: '',
+          ackFor: '', doneFor: '', doneTimer: 0, lastDone: '', panel: null, panelTimer: 0, wake: null, alarmOn: false, vib: 0,
+          testTimer: 0, polling: false, net: true, guard: false, locked: false, mode: '', allowUnload: false };
+var ALARM = { el: null, ok: false };
+var BAT = null;
 
-function startKiosk() {
-  setKioskFlag(true);
-  openKiosk();
+function deptTitle() { return (S.me && S.me.user && (S.me.user.label || S.me.user.name)) || (deptDevice() || {}).name || 'هاتف القسم'; }
+
+function kioskEl() {
+  if (!K.el) {
+    K.el = document.createElement('div');
+    K.el.id = 'kiosk';
+    document.body.appendChild(K.el);
+  }
+  return K.el;
 }
 
 function openKiosk() {
-  if (K.el) return;
-  K.el = document.createElement('div');
-  K.el.id = 'kiosk';
-  document.body.appendChild(K.el);
-  kioskGate();
+  kioskEl();
+  lockdown(true);
+  K.panel = null;
+  kioskIdle();
+  startPolling();
+  keepAwake();
+  armAudio();   // التطبيق المثبت يسمح بالصوت تلقائياً، وإلا يُفعَّل بأول لمسة للشاشة
+  if (!BAT && navigator.getBattery) navigator.getBattery().then(function (b) { BAT = b; }, function () {});
 }
 
-/** المتصفح يشترط لمسة قبل تشغيل الصوت أو الكاميرا، لذلك تظهر هذه الشاشة بعد كل فتح للتطبيق */
-function kioskGate() {
-  K.el.className = 'idle';
-  K.el.innerHTML = '<img src="icons/logo.png" alt="" width="96" height="96"><h1>' + esc(S.me.user.label || S.me.user.name) + '</h1>' +
-    '<p>وضع القسم لإثبات الحضور المفاجئ</p><ul><li>ضع الهاتف على الشاحن</li><li>ارفع صوت الرنين ولا تضعه على الصامت</li><li>اسمح بالكاميرا عند الطلب</li><li>بصمات الموظفات (حتى 5) مضافة في إعدادات الهاتف</li></ul>' +
-    '<button class="btn block" id="kgo">' + icon('alarm') + 'تفعيل وضع القسم</button><button class="kx" id="kout">خروج</button>';
-  $('#kgo', K.el).onclick = function () {
-    try {
-      K.ctx = K.ctx || new (window.AudioContext || window.webkitAudioContext)();
-      if (K.ctx.resume) K.ctx.resume();
-    } catch (e) { console.error(e); }
-    keepAwake();
-    // طلب إذن الكاميرا الآن حتى لا يظهر السؤال لأول موظف أثناء الجولة
-    (navigator.mediaDevices && navigator.mediaDevices.getUserMedia
-      ? navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false }).then(function (s) { s.getTracks().forEach(function (t) { t.stop(); }); }, function () { toast('لم يُسمح بالكاميرا، لن يستطيع موظفو الصورة الإثبات', 'bad'); })
-      : Promise.resolve()).then(function () { kioskIdle(); startPolling(); });
-  };
-  $('#kout', K.el).onclick = function () { leaveKiosk(); };
+/* ----- القفل: الرجوع، القائمة، مغادرة الصفحة، ملء الشاشة ----- */
+function lockdown(on) {
+  document.body.classList.toggle('kiosk-on', on);
+  if (on && !K.locked) {
+    K.locked = true;
+    history.pushState({ kiosk: 1 }, '');
+    window.addEventListener('popstate', onKioskBack);
+    document.addEventListener('pointerup', onKioskTouch, true);
+    document.addEventListener('contextmenu', noMenu, true);
+    window.addEventListener('beforeunload', onKioskUnload);
+  } else if (!on && K.locked) {
+    K.locked = false;
+    window.removeEventListener('popstate', onKioskBack);
+    document.removeEventListener('pointerup', onKioskTouch, true);
+    document.removeEventListener('contextmenu', noMenu, true);
+    window.removeEventListener('beforeunload', onKioskUnload);
+  }
 }
+/** زر الرجوع لا يُخرج من وضع القسم: تعود الصفحة نفسها فوراً */
+function onKioskBack() {
+  history.pushState({ kiosk: 1 }, '');
+  K.guard = false;
+  if (K.mode === 'pin') return kioskBack();
+  toast('وضع القسم مقفل — لا يمكن الخروج منه', 'bad');
+}
+/** كل لمسة: تحمي زر الرجوع، وتفعّل الصوت إن لم يكن مفعّلاً، وتعيد ملء الشاشة */
+function onKioskTouch() {
+  if (!K.guard) { history.pushState({ kiosk: 1 }, ''); K.guard = true; }
+  if (!ALARM.ok || (ALARM.el && ALARM.el.paused)) armAudio();
+  if (document.fullscreenElement === null && document.documentElement.requestFullscreen && K.mode !== 'auth') {
+    document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(function () {});
+  }
+  if (K.panel) panelActivity();
+}
+function noMenu(e) { e.preventDefault(); }
+function onKioskUnload(e) { if (K.allowUnload) return; e.preventDefault(); e.returnValue = ''; }
 
 function keepAwake() {
-  if (!('wakeLock' in navigator)) return;
+  if (!('wakeLock' in navigator) || document.hidden) return;
   navigator.wakeLock.request('screen').then(function (l) { K.wake = l; }, function () {});
 }
 document.addEventListener('visibilitychange', function () {
   if (document.hidden) return;
-  if (K.el) { keepAwake(); pollKiosk(); }
+  if (K.el) {
+    keepAwake();
+    if (K.mode !== 'auth') { if (!ALARM.ok || (ALARM.el && ALARM.el.paused)) armAudio(); pollKiosk(); }
+  }
   pollRev();
 });
 
-function leaveKiosk(force) {
-  if (!force && !K.exitArm) {
-    K.exitArm = setTimeout(function () { K.exitArm = 0; var b = $('#kout', K.el); if (b) b.textContent = 'خروج'; }, 4000);
-    var b = $('#kout', K.el);
-    if (b) b.textContent = 'اضغط مرة أخرى للتأكيد';
-    return;
+/* ----- الصوت: عنصر صوت واحد يعمل باستمرار (بصوت شبه معدوم)، ويُرفع لأعلى مستوى عند الإنذار -----
+   تشغيله المستمر يُبقي التطبيق حياً في الخلفية، ويجعل رفع الصوت فورياً حتى لو أُطفئت الشاشة. */
+function alarmEl() {
+  if (ALARM.el) return ALARM.el;
+  var a = new Audio(SND.url('alarm'));
+  a.loop = true; a.preload = 'auto';
+  a.setAttribute('playsinline', '');
+  level(a, false);
+  // لا شيء من خارج التطبيق يوقف الصوت (أزرار الوسائط أو سماعة البلوتوث أو الإشعار)
+  a.addEventListener('pause', function () {
+    if (!K.el || !ALARM.ok || K.mode === 'auth') return;
+    setTimeout(function () { if (a.paused && K.el) a.play().catch(function () { ALARM.ok = false; kioskBadges(); }); }, 250);
+  });
+  ALARM.el = a;
+  if ('mediaSession' in navigator) {
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: 'وضع القسم يعمل', artist: deptTitle() });
+      ['pause', 'stop', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack'].forEach(function (x) {
+        try { navigator.mediaSession.setActionHandler(x, function () { a.play().catch(function () {}); }); } catch (e) {}
+      });
+    } catch (e) {}
   }
-  clearTimeout(K.exitArm); K.exitArm = 0;
-  stopRing(); stopCamera(); clearInterval(K.timer); clearInterval(K.clock);
-  if (K.wake && K.wake.release) K.wake.release();
-  setKioskFlag(false);
-  K.el.remove(); K.el = null; K.round = null; K.ringFor = '';
+  return a;
+}
+function level(a, loud) {
+  a.volume = loud ? 1 : 0.001;
+  if (isIOS) a.muted = !loud;   // iPhone يتجاهل مستوى الصوت
+}
+function armAudio() {
+  var a = alarmEl();
+  level(a, K.alarmOn);
+  return a.play().then(function () { ALARM.ok = true; kioskBadges(); return true; },
+    function () { ALARM.ok = false; kioskBadges(); return false; });
+}
+function ringOn() {
+  if (K.alarmOn) return;
+  K.alarmOn = true;
+  var a = alarmEl();
+  try { a.currentTime = 0; } catch (e) {}
+  level(a, true);
+  if (a.paused) armAudio();
+  clearInterval(K.vib);
+  var buzz = function () { if (navigator.vibrate) navigator.vibrate([700, 250, 700, 250]); };
+  buzz();
+  K.vib = setInterval(buzz, 2000);
+  fullyAlarm();
+  kioskBadges();
+}
+function ringOff() {
+  clearTimeout(K.testTimer);
+  if (!K.alarmOn) return;
+  K.alarmOn = false;
+  if (ALARM.el) level(ALARM.el, false);
+  clearInterval(K.vib); K.vib = 0;
+  if (navigator.vibrate) navigator.vibrate(0);
+  kioskBadges();
+}
+/** هل الجولة الحالية ما زالت تحتاج الجرس */
+function roundLive() {
+  var d = K.round;
+  return !!(d && d.until > Date.now() && (d.done || []).length < d.people.length);
+}
+/** Fully Kiosk Browser (اختياري): يضيء الشاشة ويرفع صوت الوسائط لأقصى حد ويجلب التطبيق للأمام */
+function fullyAlarm() {
+  var f = window.fully;
+  if (!f) return;
+  try { f.turnScreenOn(); } catch (e) {}
+  try { f.bringToForeground(); } catch (e) {}
+  try { f.setAudioVolume(100, 3); } catch (e) {}
 }
 
+/* ----- الاتصال بالخادم: كل 6 ثوانٍ، ومعه «نبض» الهاتف للإدارة ----- */
 function startPolling() {
   clearInterval(K.timer);
   pollKiosk();
-  K.timer = setInterval(pollKiosk, 10000);
+  K.timer = setInterval(pollKiosk, 6000);
 }
-
+function kioskState() {
+  return { armed: !!(ALARM.ok && ALARM.el && !ALARM.el.paused), vis: !document.hidden, ring: K.alarmOn,
+           bat: BAT ? BAT.level : null, chg: BAT ? BAT.charging : null };
+}
 function pollKiosk() {
-  if (!K.el || K.busy) return;
-  callQuiet('kioskPoll').then(function (res) {
-    if (!K.el) return;
+  if (!K.el || K.polling || K.mode === 'auth' || !S.token) return;
+  K.polling = true;
+  callQuiet('kioskPoll', { state: kioskState() }).then(function (res) {
+    K.polling = false;
+    if (!K.el || K.mode === 'auth') return;
     if (!res.ok) {
-      if (res.code === 'AUTH') { leaveKiosk(true); return authLost(); }
-      return kioskStatus('انقطع الاتصال، تتم إعادة المحاولة…');
+      if (res.code === 'AUTH') return authLost();
+      K.net = false;
+      return kioskBadges();
     }
+    K.net = true;
     var d = res.data;
+    if (d.cmd) setTimeout(function () { if (K.el && K.mode !== 'auth') kioskCommand(d.cmd); }, 0);   // بعد تحديث حالة الجولة
+    // انتهت مهلة فتح اللوحة في الخادم (5 دقائق) فتُقفل هنا أيضاً
+    if (K.panel && K.panel.how !== 'offline' && !d.unlocked && Date.now() - K.panel.at > 15000) closePanel();
     if (!d.active) {
-      if (K.round) { K.round = null; stopRing(); stopCamera(); kioskIdle(); }
-      return kioskStatus('');
+      if (K.round) {
+        K.round = null; ringOff(); stopCamera(); K.pick = null;
+        clearTimeout(K.doneTimer); K.doneTimer = 0;
+        if (!K.panel) kioskIdle();
+      } else kioskBadges();
+      return;
     }
     var isNew = !K.round || K.round.id !== d.id;
-    K.round = d; d.until = Date.now() + d.secondsLeft * 1000;
-    if (isNew) { K.muted = false; K.pick = null; }
-    if (K.pick) return;               // موظف في منتصف الإثبات، لا نقاطعه
+    d.until = Date.now() + d.secondsLeft * 1000;
+    K.round = d;
+    if (isNew) {
+      K.pick = null; K.doneFor = ''; clearTimeout(K.doneTimer); K.doneTimer = 0;
+      stopCamera();
+      if (K.ackFor !== d.id) {
+        K.ackFor = d.id;
+        callQuiet('kioskAck', { roundId: d.id }).then(function (r) { if (!r.ok) K.ackFor = ''; });
+      }
+      if (K.panel) closePanel(true);   // الإنذار له الأولوية
+    }
+    var complete = (d.done || []).length >= d.people.length;
+    if (complete) ringOff(); else ringOn();
+    if (K.panel || K.pick) return;                    // اللوحة مفتوحة أو موظف في منتصف الإثبات
+    if (complete && K.doneFor === d.id) return;       // عُرض الاكتمال وعادت الشاشة للانتظار
     kioskAlarm();
-    if (!K.muted) startRing(d.id);
   });
 }
 
-function kioskStatus(msg) {
-  var s = $('#kstat', K.el);
-  if (s) s.textContent = msg;
+/** أوامر الإدارة عن بعد */
+function kioskCommand(c) {
+  if (c.cmd === 'unlock') return openPanel('remote', c.by);
+  if (c.cmd === 'test') {
+    toast('اختبار الجرس من الإدارة', 'ok');
+    testRing(6000);
+  }
+}
+function testRing(ms) {
+  ringOn();
+  clearTimeout(K.testTimer);
+  K.testTimer = setTimeout(function () { if (!roundLive()) ringOff(); }, ms);
 }
 
+/* ----- الشاشات ----- */
+function kioskBadges() {
+  var box = K.el && $('#kbadges', K.el);
+  if (!box) return;
+  var out = [];
+  out.push(K.net ? ['ok', 'متصل بالنظام'] : ['bad', 'لا يوجد اتصال بالإنترنت — تتم إعادة المحاولة']);
+  out.push(ALARM.ok && ALARM.el && !ALARM.el.paused ? ['ok', 'الصوت مفعّل'] : ['bad', 'المس الشاشة لتفعيل الصوت']);
+  if (BAT) out.push(BAT.charging ? ['ok', 'على الشاحن ' + Math.round(BAT.level * 100) + '%'] : [BAT.level < 0.3 ? 'bad' : 'warn', 'ليس على الشاحن ' + Math.round(BAT.level * 100) + '%']);
+  box.innerHTML = out.map(function (b) { return '<span class="kb ' + b[0] + '">' + esc(b[1]) + '</span>'; }).join('');
+}
+
+function lockButton() { return '<button class="klock" id="klock" aria-label="لوحة هاتف القسم">' + icon('lock') + '</button>'; }
+
 function kioskIdle() {
+  if (!K.el) return;
+  K.mode = 'idle';
   clearInterval(K.clock);
   K.el.className = 'idle ready';
-  K.el.innerHTML = '<img src="icons/logo.png" alt="" width="96" height="96"><h1>' + esc(S.me.user.label || S.me.user.name) + '</h1>' +
-    '<div class="clock" id="kclock"></div><p>وضع القسم جاهز، بانتظار طلب الإدارة</p><p class="mute" id="kstat"></p>' +
-    '<button class="kx" id="kout">خروج من وضع القسم</button>';
-  $('#kout', K.el).onclick = function () { leaveKiosk(); };
+  K.el.innerHTML = lockButton() + '<img src="icons/logo.png" alt="" width="96" height="96"><h1>' + esc(deptTitle()) + '</h1>' +
+    '<div class="clock" id="kclock"></div><p>وضع القسم يعمل — بانتظار طلب الإدارة</p>' +
+    '<div class="kbadges" id="kbadges"></div>' + (K.lastDone ? '<p class="mute">' + esc(K.lastDone) + '</p>' : '');
+  $('#klock', K.el).onclick = kioskUnlock;
   var tickClock = function () { var c = $('#kclock', K.el); if (c) c.textContent = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); };
   tickClock();
   K.clock = setInterval(tickClock, 15000);
+  kioskBadges();
 }
 
 /* قائمة الأسماء أثناء الإنذار */
 function kioskAlarm() {
+  if (!K.el || !K.round) return;
+  K.mode = 'alarm';
   clearInterval(K.clock);
-  var d = K.round;
-  K.el.className = 'alarm';
-  K.el.innerHTML = '<div class="khead"><h1>إثبات حضور مفاجئ</h1><div class="count" id="kleft"></div><p id="kprog"></p>' +
-    '<button class="kx" id="kmute">كتم الجرس</button></div><div class="kgrid" id="kgrid"></div><p class="kfoot">اختر اسمك واكتب رمز PIN، ثم تُلتقط صورة أو تُطلب بصمتك</p>';
-  $('#kmute', K.el).onclick = function () { K.muted = true; stopRing(); this.remove(); };
-  var paintList = function () {
-    var left = Math.max(0, Math.round((d.until - Date.now()) / 1000));
-    var lb = $('#kleft', K.el);
-    if (!lb) return clearInterval(K.clock);
-    lb.textContent = pad(Math.floor(left / 60)) + ':' + pad(left % 60);
-    if (left <= 0) { clearInterval(K.clock); K.round = null; stopRing(); kioskIdle(); }
-  };
-  var done = d.done || [];
-  $('#kprog', K.el).textContent = 'أثبت ' + done.length + ' من ' + d.people.length;
+  var d = K.round, done = d.done || [], complete = done.length >= d.people.length;
+  K.el.className = complete ? 'alarm complete' : 'alarm';
+  K.el.innerHTML = lockButton() + '<div class="khead"><h1>' + (complete ? '✓ اكتمل إثبات حضور الجميع' : 'إثبات حضور مفاجئ') + '</h1>' +
+    '<div class="count" id="kleft"></div><p id="kprog">أثبت ' + done.length + ' من ' + d.people.length + '</p><div class="kbadges" id="kbadges"></div></div>' +
+    '<div class="kgrid" id="kgrid"></div><p class="kfoot">' + (complete ? 'سكت الجرس تلقائياً بعد إثبات آخر شخص'
+      : 'اختر اسمك واكتب رمز PIN، ثم تُلتقط صورتك أو تُطلب بصمتك. الجرس يسكت تلقائياً بعد إثبات الجميع') + '</p>';
+  $('#klock', K.el).onclick = kioskUnlock;
   $('#kgrid', K.el).innerHTML = d.people.map(function (p) {
     var ok = done.indexOf(p.id) > -1;
     return '<button class="kn' + (ok ? ' ok' : '') + '" data-id="' + p.id + '"' + (ok ? ' disabled' : '') + '><b>' + esc(p.name) + '</b><small>' +
       (ok ? '✓ تم الإثبات' : esc(p.title) + (p.mode === 'finger' ? ' · بصمة' : '')) + '</small></button>';
   }).join('');
   on($('#kgrid', K.el), 'id', function (id) { kioskPin(id); });
-  paintList();
-  K.clock = setInterval(paintList, 1000);
-  if (done.length >= d.people.length) stopRing();
+  var paintLeft = function () {
+    var left = Math.max(0, Math.round((d.until - Date.now()) / 1000));
+    var lb = $('#kleft', K.el);
+    if (!lb) return clearInterval(K.clock);
+    lb.textContent = pad(Math.floor(left / 60)) + ':' + pad(left % 60);
+    if (left <= 0) { clearInterval(K.clock); K.round = null; ringOff(); kioskIdle(); }
+  };
+  paintLeft();
+  K.clock = setInterval(paintLeft, 1000);
+  if (complete) {
+    ringOff();
+    if (K.doneFor !== d.id && !K.doneTimer) {
+      K.doneTimer = setTimeout(function () {
+        K.doneTimer = 0; K.doneFor = d.id;
+        K.lastDone = 'آخر جولة (' + new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) + '): أثبت الجميع حضورهم ✓';
+        if (K.mode === 'alarm') kioskIdle();
+      }, 45000);
+    }
+  }
+  kioskBadges();
 }
 
-/* الجرس: نغمتان متكررتان بصوت عالٍ مع اهتزاز */
-function bell() {
-  if (!K.ctx) return;
-  var t = K.ctx.currentTime;
-  [[880, 0], [1318, 0.0], [880, 0.5], [1318, 0.5]].forEach(function (n) {
-    var o = K.ctx.createOscillator(), g = K.ctx.createGain();
-    o.type = 'sine'; o.frequency.value = n[0];
-    g.gain.setValueAtTime(0.0001, t + n[1]);
-    g.gain.exponentialRampToValueAtTime(0.9, t + n[1] + 0.02);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + n[1] + 0.9);
-    o.connect(g); g.connect(K.ctx.destination);
-    o.start(t + n[1]); o.stop(t + n[1] + 1);
+/* ----- لوحة هاتف القسم (مقفلة) ----- */
+function kioskUnlock() {
+  if (K.panel || $('#sheet-root .veil')) return;
+  openSheet('<h2>لوحة هاتف القسم</h2><p class="mute" style="margin-bottom:12px">للمسؤول فقط. أدخل كلمة مرور حساب القسم، أو تفتحها الإدارة عن بعد من حسابها.</p>' +
+    '<form autocomplete="off"><label class="f">كلمة مرور القسم<input type="password" name="pw" required autocomplete="off"></label>' +
+    '<div class="actions"><button type="button" class="btn soft" data-x>إلغاء</button><button class="btn">' + icon('lock') + 'فتح</button></div></form>', function (el) {
+    var f = $('form', el), auto = setTimeout(closeSheet, 60000);
+    $('[data-x]', el).onclick = function () { clearTimeout(auto); closeSheet(); };
+    f.onsubmit = function (e) {
+      e.preventDefault();
+      var pw = f.pw.value, btn = $('button:not([type])', f);
+      run(btn, function () {
+        return post('deptUnlock', { password: pw }).then(function (res) {
+          if (res.ok) { clearTimeout(auto); rememberDeptPw(pw); return openPanel('password'); }
+          if (res.code === 'NET') {
+            return checkDeptPwOffline(pw).then(function (ok) {
+              if (ok) { clearTimeout(auto); openPanel('offline'); }
+              else toast('لا يوجد اتصال، وكلمة المرور لا تطابق آخر كلمة محفوظة على الهاتف', 'bad');
+            });
+          }
+          if (res.code === 'AUTH') { clearTimeout(auto); closeSheet(); return authLost(); }
+          f.pw.value = '';
+          toast(res.error, 'bad');
+        });
+      });
+    };
+    setTimeout(function () { try { f.pw.focus(); } catch (e) {} }, 200);
   });
-  if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
 }
-function startRing(id) {
-  if (K.ringFor === id && K.ring) return;
-  stopRing();
-  K.ringFor = id;
-  if (K.ctx && K.ctx.resume) K.ctx.resume();
-  bell();
-  K.ring = setInterval(bell, 2200);
+
+function kbtn(k, ic, title, sub, cls) {
+  return '<button class="kpbtn ' + (cls || '') + '" data-kp="' + k + '">' + icon(ic) + '<span><b>' + title + '</b><small>' + sub + '</small></span></button>';
 }
-function stopRing() { clearInterval(K.ring); K.ring = 0; }
+
+function openPanel(how, by) {
+  closeSheet();
+  stopCamera(); K.pick = null; K.pin = ''; K.busy = false;
+  K.panel = { how: how, by: by || '', at: Date.now() };
+  K.mode = 'panel';
+  clearInterval(K.clock);
+  panelActivity();
+  K.el.className = 'panel';
+  K.el.innerHTML = '<div class="khead"><div class="kpanel-ico">' + icon('lock') + '</div><h1>لوحة هاتف القسم</h1><p>' + esc(deptTitle()) + '</p>' +
+    '<p class="mute">' + (how === 'remote' ? 'فُتحت عن بعد بواسطة ' + esc(by) : how === 'offline' ? 'فُتحت بدون إنترنت — الخيارات التي تحتاج الخادم لن تعمل' : 'فُتحت بكلمة مرور القسم') +
+    ' · تُقفل تلقائياً بعد دقيقتين دون استخدام</p></div>' +
+    (K.alarmOn ? '<p class="note bad kpnote">جولة إثبات حضور جارية — الجرس يستمر حتى يثبت الجميع</p>' : '') +
+    '<div class="kpanel">' +
+      kbtn('fingers', 'finger', 'بصمات الموظفات', 'تسجيل بصمة إثبات الحضور على هذا الهاتف') +
+      kbtn('test', 'alarm', 'اختبار الجرس', 'يرن 5 ثوانٍ بأعلى صوت') +
+      kbtn('push', 'bell', pushOn() ? 'الإشعارات مفعّلة — إرسال تجريبي' : 'تفعيل إشعارات الهاتف', 'توقظ الهاتف بالإنذار حتى لو كانت الشاشة مطفأة') +
+      kbtn('setup', 'cog', 'تعليمات قفل الهاتف', 'تثبيت الشاشة، البطارية، الصوت') +
+      kbtn('reload', 'refresh', 'تحديث التطبيق', 'يعيد التحميل ويعود لوضع القسم مباشرة') +
+      kbtn('logout', 'back', 'الخروج من حساب القسم', 'يُنهي وضع القسم على هذا الهاتف', 'danger') +
+    '</div><button class="btn block" id="kclose">' + icon('lock') + 'إقفال والعودة لوضع القسم</button>';
+  $('#kclose', K.el).onclick = function () { closePanel(); };
+  on(K.el, 'kp', function (k, btn) {
+    panelActivity();
+    if (k === 'fingers') return panelFingers();
+    if (k === 'test') { testRing(5000); return toast('اختبار الجرس 5 ثوانٍ', 'ok'); }
+    if (k === 'push') return run(btn, function () { return pushOn() ? testPush() : enablePush().then(function () { if (K.panel) openPanel(K.panel.how, K.panel.by); }); });
+    if (k === 'setup') return setupGuideSheet();
+    if (k === 'reload') { K.allowUnload = true; return location.reload(); }
+    if (k === 'logout') {
+      return confirmSheet('الخروج من حساب القسم', 'سيتوقف وضع القسم على هذا الهاتف ولن يرن عند طلب الإدارة حتى يُسجَّل الدخول بحساب القسم من جديد.', 'خروج', function () {
+        if (K.panel && K.panel.how === 'offline') { exitDept(); return Promise.resolve(); }
+        return call('logout').then(exitDept);
+      }, true);
+    }
+  });
+  toast('فُتحت لوحة هاتف القسم', 'ok');
+}
+function panelActivity() {
+  clearTimeout(K.panelTimer);
+  K.panelTimer = setTimeout(function () { closePanel(); }, 120000);
+}
+function closePanel(silent) {
+  if (!K.panel) return;
+  K.panel = null;
+  clearTimeout(K.panelTimer);
+  closeSheet();
+  if (S.token) callQuiet('deptLock');
+  if (K.round && K.round.until > Date.now()) kioskAlarm(); else kioskIdle();
+  if (!silent) toast('أُقفلت لوحة هاتف القسم', 'ok');
+}
+
+/** إنهاء وضع القسم على هذا الهاتف (من اللوحة المفتوحة فقط) */
+function exitDept() {
+  setDeptDevice(null);
+  try { localStorage.removeItem(DEPT_PW); } catch (e) {}
+  var el = K.el;
+  K.el = null; K.panel = null; K.round = null; K.pick = null; K.mode = '';
+  ringOff(); stopCamera();
+  clearInterval(K.timer); clearInterval(K.clock); clearTimeout(K.panelTimer); clearTimeout(K.doneTimer);
+  if (ALARM.el) { ALARM.ok = false; ALARM.el.pause(); }
+  if (K.wake && K.wake.release) K.wake.release();
+  lockdown(false);
+  if (el) el.remove();
+  if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(function () {});
+  closeSheet();
+  S.token = ''; S.me = null; MEMO = {}; clearSaved(); store.set('');
+  showLogin();
+  toast('تم الخروج من حساب القسم', 'ok');
+}
+
+/** تسجيل بصمات الموظفات (اللاتي اخترن البصمة) على هذا الهاتف */
+function panelFingers() {
+  call('deptTeam').then(function (list) {
+    openSheet('<h2>' + icon('finger') + ' بصمات الموظفات</h2>' +
+      '<p class="note">١. أضف بصمة الموظفة أولاً في إعدادات هذا الهاتف (الأمان ← بصمة الإصبع). يتسع الهاتف عادةً لـ 5 بصمات.<br>٢. اضغط «تسجيل» بجانب اسمها، ثم تضع إصبعها على المستشعر.</p>' +
+      '<p class="mute" style="margin:0 0 10px">تظهر هنا فقط من اختار لها المشرف «إثبات الحضور بالبصمة».</p>' +
+      (list.length ? list.map(function (n) {
+        return '<div class="card between"><div><b>' + esc(n.name) + '</b><p class="mute">' + esc(n.title) + ' · ' +
+          (n.enrolled ? '<span class="okt">✓ مسجلة</span>' : '<span class="badt">لم تُسجَّل بعد</span>') + '</p></div><div class="actions" style="margin:0">' +
+          '<button class="btn sm" data-enroll="' + n.id + '">' + (n.enrolled ? 'إعادة' : 'تسجيل') + '</button>' +
+          (n.enrolled ? '<button class="btn danger sm" data-unenroll="' + n.id + '">حذف</button>' : '') + '</div></div>';
+      }).join('') : empty('لا يوجد موظفون بإثبات البصمة في هذا القسم', 'finger')), function (el) {
+      el.addEventListener('pointerup', panelActivity);
+      var nameOf = function (id) { return (list.filter(function (n) { return n.id === id; })[0] || {}).name || ''; };
+      on(el, 'unenroll', function (id, btn) {
+        run(btn, function () { return call('bioRemove', { purpose: 'presence', nurseId: id }).then(function () { toast('حُذفت البصمة', 'ok'); panelFingers(); }); });
+      });
+      bioAvailable().then(function (ok) {
+        if (!ok) {
+          el.querySelectorAll('[data-enroll]').forEach(function (b) { b.disabled = true; });
+          return toast('هذا الهاتف أو المتصفح لا يدعم البصمة. استخدم هاتف أندرويد ببصمة إصبع والتطبيق مثبت من Chrome', 'bad');
+        }
+        on(el, 'enroll', function (id, btn) {
+          run(btn, function () {
+            return call('bioRegisterStart', { purpose: 'presence', nurseId: id }).then(function (opt) {
+              return bioCreate(opt).then(function (data) {
+                return call('bioRegister', data).then(function () { toast('تم تسجيل بصمة ' + nameOf(id), 'ok'); panelFingers(); });
+              }, function (e) { toast(bioError(e), 'bad'); });
+            });
+          });
+        });
+      });
+    });
+  });
+}
+
+function setupGuideSheet() {
+  openSheet('<h2>' + icon('cog') + ' قفل هاتف القسم بالكامل</h2>' +
+    '<p class="mute" style="margin-bottom:10px">التطبيق نفسه لا يخرج من وضع القسم أبداً. لكن زر الشاشة الرئيسية وقائمة التطبيقات الأخيرة يتحكم بهما نظام أندرويد، ويُقفلان بميزة «تثبيت الشاشة» المدمجة:</p>' +
+    '<p class="note"><b>١. تفعيل تثبيت الشاشة (مرة واحدة):</b><br>الإعدادات ← الأمان (أو: الأمان والخصوصية ← إعدادات أمان أخرى) ← <b>تثبيت التطبيق / Pin app</b> ← تشغيل، وفعّل <b>«طلب رمز PIN قبل إلغاء التثبيت»</b>.</p>' +
+    '<p class="note"><b>٢. تثبيت التطبيق:</b><br>افتح التطبيق ← زر التطبيقات الأخيرة (▢) ← اضغط أيقونة التطبيق أعلى نافذته ← <b>تثبيت</b>. لا يُلغى إلا برمز قفل الهاتف، فلا تعطه لأحد.</p>' +
+    '<p class="note"><b>٣. الطاقة والصوت:</b><br>الهاتف على الشاحن دائماً · صوت الوسائط على الأعلى · الإعدادات ← التطبيقات ← جداول التمريض (و Chrome) ← البطارية ← <b>غير مقيد</b> · مهلة إطفاء الشاشة أطول مدة.</p>' +
+    '<p class="note warn"><b>للعلم:</b> زر الطاقة يطفئ الشاشة فقط ولا يوقف وضع القسم؛ الإنذار يوقظ الهاتف بإشعار عاجل، ويستمر الصوت. أزرار رفع وخفض الصوت يتحكم بها النظام ولا يستطيع أي تطبيق ويب منعها — لذلك يظهر للإدارة دائماً أن الإنذار وصل للهاتف ورنّ، ووقت ذلك.</p>' +
+    '<div class="actions"><button class="btn" data-x>تم</button></div>', function (el) {
+    $('[data-x]', el).onclick = closeSheet;
+    el.addEventListener('pointerup', panelActivity);
+  });
+}
+
+/** شاشة «تسجيل دخول حساب القسم» المقفلة: تظهر على هاتف القسم إن أُلغيت جلسته (كلمة مرور جديدة، إيقاف…) */
+function kioskAuth() {
+  var dev = deptDevice() || {};
+  kioskEl();
+  lockdown(true);
+  ringOff(); stopCamera();
+  clearInterval(K.timer); clearInterval(K.clock); clearTimeout(K.panelTimer);
+  K.round = null; K.pick = null; K.panel = null; K.mode = 'auth';
+  if (ALARM.el && !ALARM.el.paused) { ALARM.ok = false; ALARM.el.pause(); }
+  K.el.className = 'idle auth';
+  K.el.innerHTML = '<img src="icons/logo.png" alt="" width="88" height="88"><h1>' + esc(dev.name || 'هاتف القسم') + '</h1>' +
+    '<p>هذا الهاتف مخصص لوضع القسم.<br>يلزم تسجيل دخول حساب القسم (لدى الإدارة) لتشغيله.</p>' +
+    '<form class="kauth" autocomplete="off"><input name="login" dir="ltr" autocapitalize="off" required placeholder="اسم دخول القسم" value="' + esc(dev.login || '') + '">' +
+    '<input name="password" type="password" required placeholder="كلمة مرور القسم" autocomplete="off">' +
+    '<button class="btn block">' + icon('lock') + 'تشغيل وضع القسم</button></form>';
+  var f = $('form', K.el);
+  f.onsubmit = function (e) {
+    e.preventDefault();
+    var pw = f.password.value;
+    run($('button', f), function () {
+      return post('login', { login: f.login.value, password: pw, deptOnly: true }).then(function (res) {
+        if (!res.ok) { f.password.value = ''; return toast(res.error, 'bad'); }
+        loginDone(res.data, pw);
+      });
+    });
+  };
+}
 
 /* ----- الإثبات: PIN ثم صورة صامتة، أو PIN ثم البصمة (بدون أي تصوير) ----- */
 function stopCamera() {
@@ -1777,11 +2413,13 @@ function stopCamera() {
 }
 
 function kioskPin(id) {
-  var person = K.round.people.filter(function (p) { return p.id === id; })[0];
+  var person = K.round && K.round.people.filter(function (p) { return p.id === id; })[0];
+  if (!person) return;
   var finger = person.mode === 'finger';
   K.pick = id; K.pin = ''; K.bio = null; K.camErr = '';
-  stopRing();
-  K.el.className = 'pin';
+  K.mode = 'pin';
+  clearInterval(K.clock);
+  K.el.className = 'pin';   // الجرس يستمر: قد يكون غيرها لم يسمع بعد
   K.el.innerHTML = '<div class="khead"><h1>' + esc(person.name) + '</h1><p>اكتب رمز PIN الخاص بك</p></div>' +
     '<div class="dots" id="kdots"></div><p class="kerr" id="kerr"></p>' +
     '<div class="pad">' + [1, 2, 3, 4, 5, 6, 7, 8, 9, '', 0, '⌫'].map(function (n) {
@@ -1813,7 +2451,8 @@ function kioskPin(id) {
 
 function kioskBack() {
   stopCamera(); K.pick = null; K.pin = ''; K.busy = false; K.bio = null;
-  if (K.round && K.round.until > Date.now()) { kioskAlarm(); } else { K.round = null; kioskIdle(); }
+  if (K.panel || !K.el) return;
+  if (K.round && K.round.until > Date.now()) { kioskAlarm(); } else { K.round = null; ringOff(); kioskIdle(); }
   pollKiosk();
 }
 
@@ -1846,11 +2485,22 @@ function proofResult(id, res) {
   if (!K.el) return;
   if (res.ok) {
     stopCamera();
-    K.round.done = (K.round.done || []).concat([id]);
+    if (K.round && (K.round.done || []).indexOf(id) === -1) K.round.done = (K.round.done || []).concat([id]);
+    // بعد إثبات آخر شخص يسكت الجرس تلقائياً
+    if (!roundLive()) ringOff();
+    if (K.panel || K.pick !== id) return;
+    K.mode = 'ok';
     K.el.className = 'okscreen';
     K.el.innerHTML = '<div class="tick">✓</div><h1>تم تسجيل حضورك</h1><p>' + esc(res.data.name) + '</p><p class="mute"><span class="ltr">' + esc(res.data.at.slice(11, 19)) + '</span></p>';
-    return setTimeout(function () { K.pick = null; if (K.round && K.round.until > Date.now()) { kioskAlarm(); if (!K.muted && (K.round.done || []).length < K.round.people.length) startRing(K.round.id); } else kioskIdle(); pollKiosk(); }, 2200);
+    return setTimeout(function () {
+      if (K.pick !== id) return;
+      K.pick = null;
+      if (K.panel) return;
+      if (K.round && K.round.until > Date.now()) kioskAlarm(); else { K.round = null; kioskIdle(); }
+      pollKiosk();
+    }, 2200);
   }
+  if (K.pick !== id || !$('#kerr', K.el)) return;
   K.pin = ''; repaintDots();
   $('#kerr', K.el).textContent = res.error || 'تعذر التسجيل';
   if (/انتهت مدة|أُلغيت|سبق/.test(res.error || '')) setTimeout(kioskBack, 2000);

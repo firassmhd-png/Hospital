@@ -1,7 +1,7 @@
 /* يعمل في خلفية الهاتف حتى والتطبيق مغلق: يثبت التطبيق ويستقبل الإشعارات */
 importScripts('config.js');
 
-var CACHE = 'nurse-v5';
+var CACHE = 'nurse-v6';
 var SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/logo.png'];
 
 self.addEventListener('install', function (e) {
@@ -42,11 +42,19 @@ function deviceKey() {
   });
 }
 
+/* الإنذار (هاتف القسم): يبقى ظاهراً حتى يُلمس، ويهتز طويلاً، ويوقظ الشاشة.
+   باقي الإشعارات: اهتزاز مميز من ثلاث نبضات ويُنبَّه بها حتى لو تكررت.
+   نغمة الإشعار نفسها يحددها نظام أندرويد لكل تطبيق (دليل التركيب: «نغمة الإشعارات المميزة»). */
+var VIBRATE = {
+  alarm: [900, 300, 900, 300, 900, 300, 900, 300, 900, 300, 900],
+  other: [300, 120, 300, 120, 600]
+};
 function show(title, body, tag, type) {
   var alarm = type === 'alarm';
   return self.registration.showNotification(title, {
-    body: body, tag: tag, dir: 'rtl', lang: 'ar', requireInteraction: alarm, renotify: alarm,
-    icon: 'icons/icon-192.png', badge: 'icons/badge-96.png', vibrate: alarm ? [500, 200, 500, 200, 500, 200, 500] : [200, 100, 200]
+    body: body, tag: alarm ? 'alarm' : tag, dir: 'rtl', lang: 'ar', requireInteraction: alarm, renotify: true, silent: false,
+    icon: 'icons/icon-192.png', badge: 'icons/badge-96.png', vibrate: alarm ? VIBRATE.alarm : VIBRATE.other,
+    data: { type: type || '' }
   });
 }
 
